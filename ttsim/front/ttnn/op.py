@@ -13,6 +13,7 @@ import numbers
 import numpy as np
 from loguru import logger
 
+from ttsim.ops.desc.ttsim_layout import STORAGE_KEEPING_OPTYPES
 from ttsim.ops.op import SimOp
 from ttsim.ops.tensor import Shape, require_shape_list
 
@@ -244,6 +245,10 @@ def single_output_immediate_op(optype, /, preprocess=None):
 
         opobj = SimOp(opinfo)
         opobj.get_perf_counts(new_args, [C])
+        if optype in STORAGE_KEEPING_OPTYPES:
+            # Shape inference (set_shape) recomputes the padded shape from the logical shape and layout;
+            # a data-movement op keeps the input's padded storage.
+            C.keep_padded_shape_of(tensor_args[0])
         opobj.update_tensor_counts(new_args, [C])
         _propagate_memory_config(tensor_args, [C])
 
