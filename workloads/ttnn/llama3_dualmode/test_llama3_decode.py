@@ -50,13 +50,35 @@ def run_llama3_dualmode_decode(wlname: str, ttnn_device, cfg: dict):
         block_size=cfg.get('page_block_size', 32),
         max_num_blocks=cfg.get('page_max_num_blocks', 1024),
     )
+    # The cache's max_num_blocks are shared by the users: tt-metal's demo (models/ttt_compat/demo/
+    # simple_text_demo.py) builds the page table as [batch, max_num_blocks // batch], so each user owns
+    # max_num_blocks // batch blocks and max_seq_len must fit in them. The default max_seq_len is 4096, capped at
+    # what a user's blocks hold, so a cfg without max_seq_len stays valid (bs=32: 1024).
+    if paged_attention_config.max_num_blocks % batch != 0:
+        raise ValueError(f'page_max_num_blocks ({paged_attention_config.max_num_blocks}) must divide by the '
+                         f'batch ({batch})')
+    blocks_per_user = paged_attention_config.max_num_blocks // batch
+    max_seq_len = cfg.get('max_seq_len', min(4096, blocks_per_user * paged_attention_config.block_size))
+    if max_seq_len > blocks_per_user * paged_attention_config.block_size:
+        raise ValueError(f'max_seq_len {max_seq_len} does not fit in {blocks_per_user} blocks of '
+                         f'{paged_attention_config.block_size} per user ({paged_attention_config.max_num_blocks} '
+                         f'blocks shared by {batch} users)')
 
     logger.info(f'Loading dual-mode TT model {model_name} ({num_layers} layers, decode batch={batch})...')
     args = ModelArgs(
         ttnn_device, model_name=model_name, instruct=False,
-        max_batch_size=batch, max_seq_len=cfg.get('max_seq_len', 4096), dummy_weights=True,
+        max_batch_size=batch, max_seq_len=max_seq_len, dummy_weights=True,
     )
     args.n_layers = num_layers
+    if IS_POLARIS:
+        # Decode position the SDPA/KV-cache perf model sizes its traffic from: the last slot (max_seq_len - 1, the
+        # worst case for max_seq_len) unless the cfg sets kv_cache_pos, e.g. to a reference capture's position.
+        kv_cache_pos = cfg.get('kv_cache_pos', args.max_seq_len - 1)
+        valid_int = isinstance(kv_cache_pos, int) and not isinstance(kv_cache_pos, bool)
+        if not valid_int or not 0 <= kv_cache_pos < args.max_seq_len:
+            raise ValueError(f'kv_cache_pos must be an integer in [0, max_seq_len={args.max_seq_len}), '
+                             f'got {kv_cache_pos!r}')
+        ttnn_device.kv_cache_pos = kv_cache_pos
 
     state_dict = None
     model = Transformer(
@@ -104,17 +126,18 @@ def run_llama3_dualmode_decode(wlname: str, ttnn_device, cfg: dict):
         rot_idxs = ttnn.from_torch(torch.zeros(1, act_users, dtype=torch.int32), dtype=ttnn.uint32, device=ttnn_device)
     rot_mats = model.rope_setup.get_rot_mats(rot_idxs)
 
-    # Paged KV-cache page table [batch, max_num_blocks] (int32). Real paged decode addresses the
-    # cache through it, and the fused-update-cache + paged-SDPA ops take it as an operand (capture:
-    # page_table (1,1,1,max_num_blocks) INT32). Passing None dropped it, making those ops emit one
-    # fewer operand than hardware (arity mismatch under full-arity LUT keys).
+    # Paged KV-cache page table [batch, max_num_blocks // batch] (int32). Real paged decode addresses the
+    # cache through it, and the fused-update-cache + paged-SDPA ops take it as an operand (bs=1 capture:
+    # page_table (1,1,1,1024) INT32, i.e. max_num_blocks // batch blocks for the one user). Passing None
+    # dropped it, making those ops emit one fewer operand than hardware (arity mismatch under full-arity
+    # LUT keys).
     if IS_POLARIS:
-        page_table = ttnn._rand(shape=[batch, paged_attention_config.max_num_blocks],
+        page_table = ttnn._rand(shape=[batch, blocks_per_user],
                                 device=ttnn_device, dtype=ttnn.int32)
     else:
         import torch  # type: ignore[import-not-found]
         page_table = ttnn.from_torch(
-            torch.zeros(batch, paged_attention_config.max_num_blocks, dtype=torch.int32),
+            torch.zeros(batch, blocks_per_user, dtype=torch.int32),
             dtype=ttnn.int32, device=ttnn_device,
         )
 

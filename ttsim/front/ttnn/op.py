@@ -868,6 +868,25 @@ def repeat(input_tensor, repeats):
     )
 
 
+def _sdpa_decode_attrs(cur_pos_tensor: Any, page_table_tensor: Any, sliding_window_size: Optional[int],
+                       program_config: Any, compute_kernel_config: Any) -> dict[str, Any]:
+    """Attrs the decode SDPA builders record for the KV-cache perf model (ttsim_layout._kv_sdpa_decode_perf).
+
+    ``decode`` marks the decode form. ``has_cur_pos`` / ``has_page_table`` give the roles of the optional index
+    inputs, with the same Tensor test the shim uses to keep an input (a host ``cur_pos`` list is not an input).
+    ``k_chunk_size``, ``fp32_dest_acc_en`` and ``sliding_window_size`` set how far tt-metal's reader scans the
+    cache (sdpa_decode.cpp, rt_args_common.hpp get_workload_for_core); a value left None is not recorded.
+    """
+    return {
+        'decode': True,
+        'has_cur_pos': isinstance(cur_pos_tensor, Tensor),
+        'has_page_table': isinstance(page_table_tensor, Tensor),
+        'k_chunk_size': getattr(program_config, 'k_chunk_size', None),
+        'fp32_dest_acc_en': getattr(compute_kernel_config, 'fp32_dest_acc_en', None),
+        'sliding_window_size': sliding_window_size,
+    }
+
+
 class transformer:
     def __init__(self, config):
         pass
@@ -891,8 +910,9 @@ class transformer:
                                             **kwargs):
         """Decode SDPA (non-paged); output = q shape."""
         from .ttnn_shim import scaled_dot_product_attention_op as _sdpa
-        return _sdpa(q, k, v, cur_pos_tensor, memory_config=memory_config,
-                     scale=scale)
+        return _sdpa(q, k, v, cur_pos_tensor, memory_config=memory_config, scale=scale,
+                     **_sdpa_decode_attrs(cur_pos_tensor, None, sliding_window_size, program_config,
+                                          compute_kernel_config))
 
     @staticmethod
     def paged_scaled_dot_product_attention_decode(q, k, v, *, page_table_tensor=None,
@@ -903,8 +923,9 @@ class transformer:
         """Paged decode SDPA; output = q shape."""
         from .ttnn_shim import scaled_dot_product_attention_op as _sdpa
         return _sdpa(q, k, v, cur_pos_tensor, page_table_tensor,
-                     memory_config=memory_config,
-                     scale=scale)
+                     memory_config=memory_config, scale=scale,
+                     **_sdpa_decode_attrs(cur_pos_tensor, page_table_tensor, sliding_window_size,
+                                          program_config, compute_kernel_config))
 
 
 class experimental:

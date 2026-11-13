@@ -3272,8 +3272,9 @@ def paged_fill_cache_op(cache, input_tensor, page_table=None, batch_idx=0,
                          memory_config=None, element_size=2):
     """PagedFillCache (prefill): fill the KV cache in place; output shape = cache.
 
-    The cache tensor is updated in place on hardware; we emit a passthrough
-    SimOp and return a tensor with the cache's shape so the graph edge exists.
+    The cache tensor is updated in place on hardware; the op is costed as a write of the
+    input's tiles into the cache (ttsim_layout._kv_fill_perf) and returns a tensor with the
+    cache's shape so the graph edge exists.
     """
     assert cache.device is not None, "paged_fill_cache_op requires cache on device"
     op_name = generate_new_op_name()
@@ -3396,7 +3397,10 @@ def paged_fused_update_cache_op(k_cache, k, v_cache, v, update_idxs_tensor=None,
         'optype': 'PagedFusedUpdateCache',
         'inList': [t.name for t in in_tensors],
         'outList': [k_out.name, v_out.name],
-        'attrs': {'element_size': element_size},
+        # Roles of the optional index inputs (None inputs are dropped from inList): the perf model takes the
+        # users from update_idxs, else from page_table (ttsim_layout._kv_update_perf).
+        'attrs': {'element_size': element_size, 'has_update_idxs': update_idxs_tensor is not None,
+                  'has_page_table': page_table is not None},
     }
     opobj = SimOp(opinfo)
     out_tensors = [k_out, v_out]
@@ -3515,7 +3519,9 @@ def scaled_dot_product_attention_op(q, k, v, *extra_inputs, memory_config=None,
 
     Output shape always equals q. Extra positional tensor inputs (cur_pos,
     page_table) are recorded on the op. Non-shape kwargs (scale, is_causal, ...)
-    are stored in attrs.
+    are stored in attrs. The decode builders (ttnn.transformer.*_decode) pass
+    decode=True and has_cur_pos / has_page_table, which the perf model reads to
+    size decode K/V by position (ttsim_layout._kv_sdpa_decode_perf).
     """
     assert q.device is not None, "scaled_dot_product_attention_op requires q on device"
     op_name = generate_new_op_name()
