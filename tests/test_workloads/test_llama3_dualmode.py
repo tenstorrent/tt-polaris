@@ -171,3 +171,60 @@ def test_decode_graph_op_count(n_layers, expected_ops):
         cfg['n_layers'] = n_layers
     ops, _ = _build(run_llama3_dualmode_decode, cfg)
     assert len(ops) == expected_ops
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('bs,blocks_per_user', [(1, 1024), (32, 32)], ids=['bs1', 'bs32'])
+def test_decode_page_table_splits_blocks_per_user(bs, blocks_per_user):
+    # tt-metal's demo splits the 1024 cache blocks over the users: page_table [batch, max_num_blocks // batch].
+    cfg = {'bs': bs, 'model_name': 'llama3-8B', 'max_seq_len': 1024, 'n_layers': 1}
+    ops, tensors = _build(run_llama3_dualmode_decode, cfg)
+    sdpa = [op for op in ops if op.optype == 'ScaledDotProductAttention'][0]
+    assert list(tensors[sdpa.inList[-1]].shape) == [bs, blocks_per_user]
+
+
+@pytest.mark.unit
+def test_decode_rejects_max_seq_len_beyond_user_blocks():
+    # 32 users x 4096 positions need 4096 blocks; the cache has 1024 (32 per user = 1024 positions).
+    with pytest.raises(ValueError, match='does not fit'):
+        _build(run_llama3_dualmode_decode, {'bs': 32, 'model_name': 'llama3-8B', 'max_seq_len': 4096,
+                                            'n_layers': 1})
+
+
+def _decode_sdpa(cfg):
+    ops, _ = _build(run_llama3_dualmode_decode, cfg)
+    return [op for op in ops if op.optype == 'ScaledDotProductAttention'][0]
+
+
+@pytest.mark.unit
+def test_decode_default_max_seq_len_fits_user_blocks():
+    # bs=32 without max_seq_len: the default 4096 is capped at a user's 32 blocks of 32 = 1024 positions, so the
+    # runner builds instead of raising; the decode position is the last slot, 1023, for each of the 32 users.
+    sdpa = _decode_sdpa({'bs': 32, 'model_name': 'llama3-8B', 'n_layers': 1})
+    assert sdpa.perf_stats['instrs']['exp'] == 32 * 32 * 1024
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('kv_cache_pos,positions', [(None, 1024), (127, 128), (0, 32)], ids=['default', '127', '0'])
+def test_decode_kv_cache_pos_from_cfg(kv_cache_pos, positions):
+    # Default: the last slot (max_seq_len - 1). A cfg kv_cache_pos (e.g. a capture's position) overrides it.
+    cfg = {'bs': 1, 'model_name': 'llama3-8B', 'max_seq_len': 1024, 'n_layers': 1}
+    if kv_cache_pos is not None:
+        cfg['kv_cache_pos'] = kv_cache_pos
+    assert _decode_sdpa(cfg).perf_stats['instrs']['exp'] == 32 * positions
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('kv_cache_pos', [-1, 1024, 1.5, True], ids=['negative', 'max_seq_len', 'float', 'bool'])
+def test_decode_rejects_bad_kv_cache_pos(kv_cache_pos):
+    with pytest.raises(ValueError, match='kv_cache_pos'):
+        _build(run_llama3_dualmode_decode, {'bs': 1, 'model_name': 'llama3-8B', 'max_seq_len': 1024,
+                                            'n_layers': 1, 'kv_cache_pos': kv_cache_pos})
+
+
+@pytest.mark.unit
+def test_decode_rejects_blocks_not_divisible_by_batch():
+    # The page table splits the cache's 1024 blocks over the users; 1024 does not divide by 3.
+    with pytest.raises(ValueError, match='must divide by the batch'):
+        _build(run_llama3_dualmode_decode, {'bs': 3, 'model_name': 'llama3-8B', 'max_seq_len': 256,
+                                            'n_layers': 1})
