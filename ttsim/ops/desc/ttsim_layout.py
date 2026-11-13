@@ -10,8 +10,13 @@ Layout, shard, and transformer head op descriptors:
 Used by the TTNN front-end tracking-only operator APIs (*_op helpers) in ttnn_shim.
 """
 
+from collections.abc import Sequence
+from typing import Any
+
+from loguru import logger
+
 from ttsim.ops.desc.registry import register_ops
-from ttsim.ops.tensor import SimTensor, _coerce_shape_to_list, require_shape_list
+from ttsim.ops.tensor import SimTensor, require_shape_list
 
 TILE_HEIGHT = 32
 TILE_WIDTH = 32
@@ -260,28 +265,82 @@ def _nelems(shape):
     return n
 
 
-def _input_storage_shape_for_perf(X, op, logical_shape_list):
-    """Dims for input element/byte perf (padded TILE storage when known); output logical shape stays separate."""
-    attr_ps = op.attrs.get('input_padded_shape')
-    if attr_ps is not None:
-        try:
-            ps_list = _coerce_shape_to_list(attr_ps)
-        except TypeError:
-            ps_list = []
-        if ps_list:
-            return ps_list
-    ps_fn = getattr(X, 'padded_shape', None)
-    if callable(ps_fn):
-        try:
-            ps_obj = ps_fn()
-        except Exception:
-            ps_obj = None
-        if ps_obj is not None:
-            try:
-                return _coerce_shape_to_list(ps_obj)
-            except TypeError:
-                pass
-    return list(logical_shape_list)
+# Optypes whose output keeps the input's storage. Their descriptors count traffic with
+# _passthrough_movement_perf, and every front-end builder for them gives the output the input's padded
+# shape (Tensor.keep_padded_shape_of): the ttnn_shim Copy / I2S / S2I / Reshard builders, ttnn.typecast,
+# and single_output_immediate_op in ttsim/front/ttnn/op.py, which reads this set.
+STORAGE_KEEPING_OPTYPES: frozenset[str] = frozenset(
+    {'Copy', 'InterleavedToSharded', 'ShardedToInterleaved', 'Reshard', 'Move', 'Typecast'})
+
+
+def _tensor_storage_shape(T: SimTensor) -> list[int]:
+    """Stored shape of one tensor: hw_shape > consistent padded_shape() > logical, then last two dims
+    rounded to whole tiles when the tensor is TILE layout (so a directly-assigned logical shape, e.g. an
+    op output, is still counted as the tiles the hardware allocates). A TILE tensor of rank < 2 is a single
+    row of tiles: [N] is stored as [1, N] before rounding, the same view the byte count takes."""
+    shape = T._storage_shape_list()
+    if getattr(getattr(T, 'layout', None), 'name', '') == 'TILE_LAYOUT':
+        if len(shape) < 2:
+            logger.debug("SimTensor({}): rank-{} TILE tensor {} counted as one row of tiles {}", T.name,
+                         len(shape), shape, _pad_to_tile_shape([1] * (2 - len(shape)) + shape))
+            shape = [1] * (2 - len(shape)) + shape
+        shape = _pad_to_tile_shape(shape)
+    return shape
+
+
+def _movement_bytes(T: SimTensor, storage_shape: Sequence[int], elem_size: int) -> int:
+    """Bytes for tensor ``T`` stored as ``storage_shape``: dtype- and tile-aware when the tensor has a TT dtype,
+    otherwise ``elements * element_size`` (elements counted on the padded storage shape)."""
+    nb = T.storage_nbytes(storage_shape)
+    return nb if nb is not None else _nelems(storage_shape) * elem_size
+
+
+def _passthrough_movement_perf(X: SimTensor, Y: SimTensor, op: Any) -> dict[str, Any]:
+    """perf_stats for a 1->1 op that keeps the input's storage (Copy, InterleavedToSharded,
+    ShardedToInterleaved, Reshard, Move, Typecast). Both sides are counted on the input's stored shape,
+    each with its own dtype; an output in a different layout is counted on its own stored shape.
+    Output logical shape is unchanged."""
+    elem_size = op.attrs.get('element_size', 2)
+    in_storage = _tensor_storage_shape(X)
+    same_layout = getattr(X, 'layout', None) == getattr(Y, 'layout', None)
+    out_storage = in_storage if same_layout else _tensor_storage_shape(Y)
+    out_elems = _nelems(out_storage)
+    return {
+        'inElems': _nelems(in_storage),
+        'outElems': out_elems,
+        'inBytes': _movement_bytes(X, in_storage, elem_size),
+        'outBytes': _movement_bytes(Y, out_storage, elem_size),
+        'instrs': {'mov': out_elems},
+    }
+
+
+def _tensor_traffic(tensors: Sequence[SimTensor], elem_size: int) -> tuple[int, int]:
+    """(elements, bytes) over ``tensors`` counted on their padded storage (tile-aware for TILE tensors;
+    dtype-aware bytes when the tensor has a TT dtype, else elements * element_size)."""
+    elems = 0
+    nbytes = 0
+    for T in tensors:
+        if not T.shape:
+            continue
+        storage = _tensor_storage_shape(T)
+        elems += _nelems(storage)
+        nbytes += _movement_bytes(T, storage, elem_size)
+    return elems, nbytes
+
+
+def _storage_perf(iTList: Sequence[SimTensor], oTList: Sequence[SimTensor], op: Any) -> dict[str, Any]:
+    """perf_stats for an op that reads ``iTList`` and writes ``oTList``, counted on padded storage.
+    The movement-instruction count is the elements written."""
+    elem_size = op.attrs.get('element_size', 2)
+    in_elems, in_bytes = _tensor_traffic(iTList, elem_size)
+    out_elems, out_bytes = _tensor_traffic(oTList, elem_size)
+    return {
+        'inElems': in_elems,
+        'outElems': out_elems,
+        'inBytes': in_bytes,
+        'outBytes': out_bytes,
+        'instrs': {'mov': out_elems},
+    }
 
 
 def tilize_sinf(iTList, oTList, op, **kwargs):
@@ -316,8 +375,8 @@ def tilize_sinf(iTList, oTList, op, **kwargs):
     elem_size = op.attrs.get('element_size', 2)
     in_elems = _nelems(in_shape)
     out_elems = _nelems(out_padded)
-    in_bytes = in_elems * elem_size
-    out_bytes = out_elems * elem_size
+    in_bytes = _movement_bytes(X, in_shape, elem_size)
+    out_bytes = _movement_bytes(oTList[0], out_padded, elem_size)
 
     op.perf_stats = {
         'inElems': in_elems,
@@ -344,17 +403,16 @@ def untilize_sinf(iTList, oTList, op, **kwargs):
     oTList[0].shape = out_shape
     oTList[0].dtype = X.dtype
 
-    # perf_stats: input from TILE storage (padded) when available; output logical row-major; mov = elements written out.
+    # perf_stats: input on its stored TILE shape, output on its logical row-major shape, each with its own
+    # dtype (the inverse of Tilize); mov = elements written out.
     elem_size = op.attrs.get('element_size', 2)
-    in_storage = _input_storage_shape_for_perf(X, op, in_shape)
-    in_elems = _nelems(in_storage)
-    out_elems = _nelems(in_shape)
-
+    in_storage = _tensor_storage_shape(X)
+    out_elems = _nelems(out_shape)
     op.perf_stats = {
-        'inElems': in_elems,
+        'inElems': _nelems(in_storage),
         'outElems': out_elems,
-        'inBytes': in_elems * elem_size,
-        'outBytes': out_elems * elem_size,
+        'inBytes': _movement_bytes(X, in_storage, elem_size),
+        'outBytes': _movement_bytes(oTList[0], out_shape, elem_size),
         'instrs': {'mov': out_elems},
     }
     return
@@ -363,7 +421,8 @@ def untilize_sinf(iTList, oTList, op, **kwargs):
 def typecast_sinf(iTList, oTList, op, **kwargs):
     """Shape inference for Typecast: elementwise dtype cast — output logical shape = input,
     layout preserved (unlike Untilize). Output dtype is set on the tensor at emit time; don't
-    overwrite it here. Perf: one elementwise pass (mov = elements)."""
+    overwrite it here. Perf: one elementwise pass over the input's storage, each side with its own
+    dtype (mov = elements)."""
     assert len(iTList) == 1 and len(oTList) == 1
     X = iTList[0]
     in_shape = require_shape_list(
@@ -371,15 +430,7 @@ def typecast_sinf(iTList, oTList, op, **kwargs):
         "Typecast shape inference: input tensor shape must be known for element/byte accounting",
     )
     oTList[0].shape = in_shape
-    elem_size = op.attrs.get('element_size', 2)
-    n = _nelems(in_shape)
-    op.perf_stats = {
-        'inElems': n,
-        'outElems': n,
-        'inBytes': n * elem_size,
-        'outBytes': n * elem_size,
-        'instrs': {'mov': n},
-    }
+    op.perf_stats = _passthrough_movement_perf(X, oTList[0], op)
     return
 
 
@@ -408,8 +459,8 @@ def tilize_with_val_padding_sinf(iTList, oTList, op, **kwargs):
     op.perf_stats = {
         'inElems': in_elems,
         'outElems': out_elems,
-        'inBytes': in_elems * elem_size,
-        'outBytes': out_elems * elem_size,
+        'inBytes': _movement_bytes(X, in_shape, elem_size),
+        'outBytes': _movement_bytes(oTList[0], out_padded, elem_size),
         'instrs': {'mov': out_elems},
     }
     return
@@ -431,16 +482,16 @@ def untilize_with_unpadding_sinf(iTList, oTList, op, **kwargs):
     oTList[0].shape = out_shape
     oTList[0].dtype = X.dtype
 
-    # perf_stats: input from TILE storage (padded) when available; out_elems from requested output shape.
+    # perf_stats: input on its stored TILE shape, output on the requested (cropped) row-major shape, each
+    # with its own dtype; mov = elements written out.
     elem_size = op.attrs.get('element_size', 2)
-    in_storage = _input_storage_shape_for_perf(X, op, in_shape)
-    in_elems = _nelems(in_storage)
+    in_storage = _tensor_storage_shape(X)
     out_elems = _nelems(out_shape)
     op.perf_stats = {
-        'inElems': in_elems,
+        'inElems': _nelems(in_storage),
         'outElems': out_elems,
-        'inBytes': in_elems * elem_size,
-        'outBytes': out_elems * elem_size,
+        'inBytes': _movement_bytes(X, in_storage, elem_size),
+        'outBytes': _movement_bytes(oTList[0], out_shape, elem_size),
         'instrs': {'mov': out_elems},
     }
     return
@@ -467,15 +518,7 @@ def interleaved_to_sharded_sinf(iTList, oTList, op, **kwargs):
     oTList[0].dtype = X.dtype
     _propagate_hw_shape(X, oTList[0])  # propagate NHWC-flattened hw shape (and its halo marker)
 
-    elem_size = op.attrs.get('element_size', 2)
-    elems = _nelems(in_shape)
-    op.perf_stats = {
-        'inElems': elems,
-        'outElems': elems,
-        'inBytes': elems * elem_size,
-        'outBytes': elems * elem_size,
-        'instrs': {'mov': elems},
-    }
+    op.perf_stats = _passthrough_movement_perf(X, oTList[0], op)
     return
 
 
@@ -491,15 +534,7 @@ def sharded_to_interleaved_sinf(iTList, oTList, op, **kwargs):
     oTList[0].dtype = X.dtype
     _propagate_hw_shape(X, oTList[0])  # propagate NHWC-flattened hw shape (and its halo marker)
 
-    elem_size = op.attrs.get('element_size', 2)
-    elems = _nelems(in_shape)
-    op.perf_stats = {
-        'inElems': elems,
-        'outElems': elems,
-        'inBytes': elems * elem_size,
-        'outBytes': elems * elem_size,
-        'instrs': {'mov': elems},
-    }
+    op.perf_stats = _passthrough_movement_perf(X, oTList[0], op)
     return
 
 
@@ -515,15 +550,7 @@ def reshard_sinf(iTList, oTList, op, **kwargs):
     oTList[0].dtype = X.dtype
     _propagate_hw_shape(X, oTList[0])  # propagate NHWC-flattened hw shape (and its halo marker)
 
-    elem_size = op.attrs.get('element_size', 2)
-    elems = _nelems(in_shape)
-    op.perf_stats = {
-        'inElems': elems,
-        'outElems': elems,
-        'inBytes': elems * elem_size,
-        'outBytes': elems * elem_size,
-        'instrs': {'mov': elems},
-    }
+    op.perf_stats = _passthrough_movement_perf(X, oTList[0], op)
     return
 
 
@@ -542,15 +569,7 @@ def nlp_concat_heads_sinf(iTList, oTList, op, **kwargs):
     oTList[0].shape = out_shape
     oTList[0].dtype = X.dtype
 
-    elem_size = op.attrs.get('element_size', 2)
-    elems = _nelems(in_shape)
-    op.perf_stats = {
-        'inElems': elems,
-        'outElems': elems,
-        'inBytes': elems * elem_size,
-        'outBytes': elems * elem_size,
-        'instrs': {'mov': elems},
-    }
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -598,16 +617,7 @@ def nlp_create_qkv_heads_sinf(iTList, oTList, op, **kwargs):
     oTList[2].shape = v_shape
     oTList[2].dtype = X.dtype
 
-    elem_size = op.attrs.get('element_size', 2)
-    in_elems = sum(_nelems(t.shape) for t in iTList if t.shape)
-    out_elems = _nelems(q_shape) + _nelems(k_shape) + _nelems(v_shape)
-    op.perf_stats = {
-        'inElems': in_elems,
-        'outElems': out_elems,
-        'inBytes': in_elems * elem_size,
-        'outBytes': out_elems * elem_size,
-        'instrs': {'mov': out_elems},
-    }
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -692,7 +702,6 @@ def halo_sinf(iTList, oTList, op, **kwargs):
 
     attrs = getattr(op, 'attrs', None) or {}
     elem_size = op.attrs.get('element_size', 2)
-    elems = _nelems(in_shape)  # logical NCHW element count (inElems)
 
     # Resolved the same way bidir_bcast reaches a device (ttsim/ops/desc/helpers.py:488):
     # only the ttnn shim attaches one (ttsim/front/ttnn/tensor.py:207), so an ONNX or
@@ -715,16 +724,23 @@ def halo_sinf(iTList, oTList, op, **kwargs):
         # (WH resnet50 layer2.0 downsample: 46984 < 50176, as the capture records). Mark it so byte
         # accounting does not treat the smaller hw_shape as stale (SimTensor._storage_shape_list).
         oTList[0]._hw_shape_halo = True
-        out_elems = ext_y * C
+        out_storage = [1, 1, ext_y, C]
     else:
         _propagate_hw_shape(X, oTList[0])
-        out_elems = elems  # logical passthrough
+        # No halo extension: the output is still a new buffer that Halo writes in its own layout (row-major
+        # on hardware), not the input's storage, so it is counted on its own shape and does not inherit the
+        # input's explicit padding (Halo is not in STORAGE_KEEPING_OPTYPES).
+        out_storage = _tensor_storage_shape(oTList[0])
 
+    # Traffic is counted on the padded storage the hardware moves, not the logical elements.
+    in_storage = _tensor_storage_shape(X)
+    in_elems = _nelems(in_storage)
+    out_elems = _nelems(out_storage)
     op.perf_stats = {
-        'inElems': elems,
+        'inElems': in_elems,
         'outElems': out_elems,
-        'inBytes': elems * elem_size,
-        'outBytes': out_elems * elem_size,
+        'inBytes': _movement_bytes(X, in_storage, elem_size),
+        'outBytes': _movement_bytes(oTList[0], out_storage, elem_size),
         'instrs': {'mov': out_elems},
     }
     return
@@ -747,15 +763,7 @@ def copy_sinf(iTList, oTList, op, **kwargs):
     oTList[0].dtype = X.dtype
     _propagate_hw_shape(X, oTList[0])  # propagate NHWC-flattened hw shape (and its halo marker)
 
-    elem_size = op.attrs.get('element_size', 2)
-    elems = _nelems(in_shape)
-    op.perf_stats = {
-        'inElems': elems,
-        'outElems': elems,
-        'inBytes': elems * elem_size,
-        'outBytes': elems * elem_size,
-        'instrs': {'mov': elems},
-    }
+    op.perf_stats = _passthrough_movement_perf(X, oTList[0], op)
     return
 
 
@@ -776,29 +784,8 @@ def move_sinf(iTList, oTList, op, **kwargs):
     oTList[0].dtype = X.dtype
     _propagate_hw_shape(X, oTList[0])  # propagate NHWC-flattened hw shape (and its halo marker)
 
-    elem_size = op.attrs.get('element_size', 2)
-    elems = _nelems(in_shape)
-    op.perf_stats = {
-        'inElems': elems,
-        'outElems': elems,
-        'inBytes': elems * elem_size,
-        'outBytes': elems * elem_size,
-        'instrs': {'mov': elems},
-    }
+    op.perf_stats = _passthrough_movement_perf(X, oTList[0], op)
     return
-
-
-def _passthrough_perf(in_shapes, out_shape, elem_size):
-    """Build a passthrough perf_stats dict: 1 mov per output element."""
-    in_elems = sum(_nelems(s) for s in in_shapes if s)
-    out_elems = _nelems(out_shape)
-    return {
-        'inElems': in_elems,
-        'outElems': out_elems,
-        'inBytes': in_elems * elem_size,
-        'outBytes': out_elems * elem_size,
-        'instrs': {'mov': out_elems},
-    }
 
 
 def rotary_embedding_llama_sinf(iTList, oTList, op, **kwargs):
@@ -815,8 +802,7 @@ def rotary_embedding_llama_sinf(iTList, oTList, op, **kwargs):
     oTList[0].shape = list(in_shape)
     oTList[0].dtype = X.dtype
 
-    elem_size = op.attrs.get('element_size', 2)
-    op.perf_stats = _passthrough_perf([t.shape for t in iTList], in_shape, elem_size)
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -829,8 +815,7 @@ def plus_one_sinf(iTList, oTList, op, **kwargs):
     )
     oTList[0].shape = list(in_shape)
     oTList[0].dtype = X.dtype
-    elem_size = op.attrs.get('element_size', 2)
-    op.perf_stats = _passthrough_perf([t.shape for t in iTList], in_shape, elem_size)
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -841,8 +826,7 @@ def manual_seed_sinf(iTList, oTList, op, **kwargs):
     in_shape = require_shape_list(X.shape, "ManualSeed shape inference: seeds shape must be known")
     oTList[0].shape = list(in_shape)
     oTList[0].dtype = X.dtype
-    elem_size = op.attrs.get('element_size', 2)
-    op.perf_stats = _passthrough_perf([t.shape for t in iTList], in_shape, elem_size)
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -858,8 +842,7 @@ def sampling_sinf(iTList, oTList, op, **kwargs):
     out_shape = list(in_shape[:-1]) + [1]
     oTList[0].shape = out_shape
     oTList[0].dtype = iTList[1].dtype
-    elem_size = op.attrs.get('element_size', 2)
-    op.perf_stats = _passthrough_perf([t.shape for t in iTList], out_shape, elem_size)
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -882,16 +865,7 @@ def rotary_embedding_llama_fused_qk_sinf(iTList, oTList, op, **kwargs):
     oTList[1].shape = list(k_shape)
     oTList[1].dtype = K.dtype
 
-    elem_size = op.attrs.get('element_size', 2)
-    in_elems = sum(_nelems(t.shape) for t in iTList if t.shape)
-    out_elems = _nelems(q_shape) + _nelems(k_shape)
-    op.perf_stats = {
-        'inElems': in_elems,
-        'outElems': out_elems,
-        'inBytes': in_elems * elem_size,
-        'outBytes': out_elems * elem_size,
-        'instrs': {'mov': out_elems},
-    }
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -910,8 +884,7 @@ def paged_fill_cache_sinf(iTList, oTList, op, **kwargs):
     oTList[0].shape = list(cache_shape)
     oTList[0].dtype = cache.dtype
 
-    elem_size = op.attrs.get('element_size', 2)
-    op.perf_stats = _passthrough_perf([t.shape for t in iTList], cache_shape, elem_size)
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -936,16 +909,7 @@ def paged_fused_update_cache_sinf(iTList, oTList, op, **kwargs):
     oTList[1].shape = list(v_cache_shape)
     oTList[1].dtype = v_cache.dtype
 
-    elem_size = op.attrs.get('element_size', 2)
-    in_elems = sum(_nelems(t.shape) for t in iTList if t.shape)
-    out_elems = _nelems(k_cache_shape) + _nelems(v_cache_shape)
-    op.perf_stats = {
-        'inElems': in_elems,
-        'outElems': out_elems,
-        'inBytes': in_elems * elem_size,
-        'outBytes': out_elems * elem_size,
-        'instrs': {'mov': out_elems},
-    }
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -992,16 +956,7 @@ def nlp_create_qkv_heads_decode_sinf(iTList, oTList, op, **kwargs):
     oTList[2].shape = v_shape
     oTList[2].dtype = X.dtype
 
-    elem_size = op.attrs.get('element_size', 2)
-    in_elems = _nelems(in_shape)
-    out_elems = _nelems(q_shape) + _nelems(k_shape) + _nelems(v_shape)
-    op.perf_stats = {
-        'inElems': in_elems,
-        'outElems': out_elems,
-        'inBytes': in_elems * elem_size,
-        'outBytes': out_elems * elem_size,
-        'instrs': {'mov': out_elems},
-    }
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -1026,8 +981,7 @@ def nlp_concat_heads_decode_sinf(iTList, oTList, op, **kwargs):
     oTList[0].shape = out_shape
     oTList[0].dtype = X.dtype
 
-    elem_size = op.attrs.get('element_size', 2)
-    op.perf_stats = _passthrough_perf([in_shape], out_shape, elem_size)
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 
@@ -1046,8 +1000,7 @@ def sdpa_sinf(iTList, oTList, op, **kwargs):
     oTList[0].shape = list(q_shape)
     oTList[0].dtype = Q.dtype
 
-    elem_size = op.attrs.get('element_size', 2)
-    op.perf_stats = _passthrough_perf([t.shape for t in iTList], q_shape, elem_size)
+    op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
 

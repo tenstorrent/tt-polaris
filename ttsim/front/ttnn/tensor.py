@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: (C) 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any, Optional, Tuple, Union
+from typing import Any, Optional, Sequence, Tuple, Union
 
 from ttsim.ops.op import SimOp
 from ttsim.ops.tensor import SimTensor, Shape, require_shape_list
@@ -276,6 +276,44 @@ class Tensor(SimTensor):
         ``set_shape``) leaves the basis behind, which marks the padded shape as stale. ``_logical_shape``
         cannot serve: ``set_shape`` does not update it. Call this wherever ``_padded_shape`` is assigned."""
         self._padded_basis = None if self.shape is None else [int(d) for d in self.shape]
+
+    def set_padded_shape(self, padded_shape: Sequence[int]) -> None:
+        """Restore an explicit padded shape (``set_shape`` recomputes it from the logical shape and
+        layout, which drops padding beyond tile rounding)."""
+        self._padded_shape = Shape(list(padded_shape))
+        self._record_padded_basis()
+
+    def keep_padded_shape_of(self, src: 'Tensor') -> bool:
+        """Give this tensor ``src``'s padded shape, for a data-movement output that keeps ``src``'s storage.
+
+        Copies only when both tensors have the same layout and logical shape, and ``src``'s padded shape is
+        current for it (``src.shape`` still equals the shape it was set for, ``_padded_basis``), has the same
+        rank and covers its logical shape in every dimension. The copy is the per-dimension maximum with the
+        tile rounding of the shared logical shape in this tensor's layout, so it can only add padding.
+        Returns whether it changed the padded shape; the builders ignore the result, tests read it.
+        A shapeless tensor (shape ``Shape([])``) fails the shape check and is left unchanged."""
+        src_shape = [int(d) for d in (src.shape or [])]
+        padded_list = [int(d) for d in src.padded_shape()]
+        if src.layout == self.layout and getattr(src, '_padded_basis', None) != src_shape:
+            # A stale source padded shape (its shape was reassigned without set_shape) can point to an
+            # upstream bug, unlike the expected layout / shape mismatches below; log it apart from them.
+            logger.debug("keep_padded_shape_of: {} padded {} is stale (set for {}, shape now {}); {} keeps {}",
+                         src.name, padded_list, getattr(src, '_padded_basis', None), src_shape, self.name,
+                         self._padded_shape)
+            return False
+        if (src.layout != self.layout
+                or [int(d) for d in (self.shape or [])] != src_shape
+                or len(padded_list) != len(src_shape)
+                or any(p < l for p, l in zip(padded_list, src_shape))):
+            logger.debug("keep_padded_shape_of: {} keeps {}; {} ({}) padded {} for shape {} not copied",
+                         self.name, self._padded_shape, src.name, src.layout, padded_list, src_shape)
+            return False
+        own_list = [int(d) for d in self._calculate_padded_shape(Shape(src_shape), self.layout)]
+        merged = [max(p, o) for p, o in zip(padded_list, own_list)]
+        if merged == [int(d) for d in self._padded_shape]:
+            return False
+        self.set_padded_shape(merged)
+        return True
 
     def _calculate_padded_shape(self, logical_shape, layout):
         """Calculate padded shape based on logical shape and layout."""
@@ -831,6 +869,7 @@ def typecast(input_tensor, dtype):
         }
         opobj = SimOp(opinfo)
         opobj.get_perf_counts([input_tensor], [outT])
+        outT.keep_padded_shape_of(input_tensor)   # elementwise: the output keeps the input's storage
         opobj.update_tensor_counts([input_tensor], [outT])
         input_tensor.device.add_op(opobj)  # type: ignore[union-attr]
     return outT
