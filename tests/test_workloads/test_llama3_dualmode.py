@@ -171,3 +171,21 @@ def test_decode_graph_op_count(n_layers, expected_ops):
         cfg['n_layers'] = n_layers
     ops, _ = _build(run_llama3_dualmode_decode, cfg)
     assert len(ops) == expected_ops
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('bs,blocks_per_user', [(1, 1024), (32, 32)], ids=['bs1', 'bs32'])
+def test_decode_page_table_splits_blocks_per_user(bs, blocks_per_user):
+    # tt-metal's demo splits the 1024 cache blocks over the users: page_table [batch, max_num_blocks // batch].
+    cfg = {'bs': bs, 'model_name': 'llama3-8B', 'max_seq_len': 1024, 'n_layers': 1}
+    ops, tensors = _build(run_llama3_dualmode_decode, cfg)
+    sdpa = [op for op in ops if op.optype == 'ScaledDotProductAttention'][0]
+    assert list(tensors[sdpa.inList[-1]].shape) == [bs, blocks_per_user]
+
+
+@pytest.mark.unit
+def test_decode_rejects_max_seq_len_beyond_user_blocks():
+    # 32 users x 4096 positions need 4096 blocks; the cache has 1024 (32 per user = 1024 positions).
+    with pytest.raises(ValueError, match='does not fit'):
+        _build(run_llama3_dualmode_decode, {'bs': 32, 'model_name': 'llama3-8B', 'max_seq_len': 4096,
+                                            'n_layers': 1})

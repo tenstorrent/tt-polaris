@@ -788,6 +788,169 @@ def move_sinf(iTList, oTList, op, **kwargs):
     return
 
 
+# ---------------------------------------------------------------------------
+# KV-cache ops: size by the cache region they touch, not the whole cache.
+# Cache layout: [num_blocks, kv_heads, block_size, head_dim] (paged) or [users, kv_heads, max_seq_len, head_dim];
+# both keep kv_heads on dim 1 and the positions of one block (or one user) on dim -2.
+# The users follow tt-metal's batch B: update_idxs (one entry per user) / page_table rows for the update, page_table
+# rows (paged) or the cache batch (non-paged) for decode SDPA. The builders record the index inputs by role in the
+# op attrs. TT-Polaris's decode K/V and Q activations carry no batch (dim -3 is 1), so they are only the last
+# fallback.
+# Decode SDPA reads K/V for positions 0..cur_pos, rounded up to tt-metal's k chunk (sdpa_decode.cpp and
+# rt_args_common.hpp get_workload_for_core), or the sliding window. The workload declares the position on the device
+# as ``kv_cache_pos`` (llama3 decode: max_seq_len - 1, see workloads/ttnn/llama3_dualmode); without it the position
+# is unknown and decode SDPA keeps whole-cache accounting.
+# Bytes are counted on padded storage in each tensor's own dtype (_movement_bytes / _tensor_traffic).
+# ---------------------------------------------------------------------------
+
+def _kv_cache_pos(t: SimTensor) -> int | None:
+    """Decode position declared on the tensor's device (``kv_cache_pos``), or None when not declared."""
+    pos = getattr(getattr(t, 'device', None), 'kv_cache_pos', None)
+    if pos is None:
+        return None
+    if isinstance(pos, bool) or int(pos) != pos or pos < 0:
+        raise ValueError(f"kv_cache_pos must be a non-negative integer, got {pos!r}")
+    return int(pos)
+
+
+def _kv_index_inputs(op: Any, extras: Sequence[SimTensor], roles: Sequence[str]) -> dict[str, SimTensor]:
+    """Map the optional index inputs after the data tensors to their roles. ``roles`` lists the candidates in
+    builder order; ``op.attrs['has_<role>']`` says which the builder recorded (None inputs are dropped)."""
+    present = [r for r in roles if (op.attrs or {}).get(f'has_{r}')]
+    if len(present) != len(extras):
+        raise ValueError(f"{op.optype}: {len(extras)} index input(s) but attrs record {present}")
+    return dict(zip(present, extras))
+
+
+def _kv_dim(t: SimTensor, dim: int, what: str) -> int:
+    return int(require_shape_list(t.shape, f"KV-cache op: {what} shape must be known")[dim])
+
+
+_SDPA_DECODE_DEFAULT_PAGED_K_CHUNK = 32   # sdpa_decode.cpp kDefaultDecodeChunkSize: paged call with no program config
+_SDPA_DECODE_MAX_K_CHUNK = 512            # sdpa_decode.cpp get_chunk_size cap (non-paged default)
+
+
+def _sdpa_decode_k_chunk(op: Any, pos: int, paged: bool, seq_len: int) -> int:
+    """K chunk (positions) tt-metal's decode SDPA reader scans in (sdpa_decode.cpp). A program config's
+    k_chunk_size > 0 is used as given. Otherwise a non-paged call takes the largest power-of-2 divisor of the cache
+    length, at most 512 (get_chunk_size); a paged call with no program config gets the default config's 32; and a
+    paged call with k_chunk_size 0 is sized in the kernels: the next power of 2 of the tiles up to pos, at most the
+    DST size (4 tiles with fp32 accumulation, else 8; rt_args_common.hpp get_dynamic_Sk_chunk_t)."""
+    k_chunk = op.attrs.get('k_chunk_size')
+    if k_chunk:
+        return int(k_chunk)
+    if not paged:
+        i = 1
+        while i < seq_len and seq_len % (1 << (i + 1)) == 0:
+            i += 1
+        return min(_SDPA_DECODE_MAX_K_CHUNK, 1 << i)
+    if k_chunk is None:
+        return _SDPA_DECODE_DEFAULT_PAGED_K_CHUNK
+    dst_tiles = 4 if op.attrs.get('fp32_dest_acc_en') else 8
+    seq_tiles = pos // TILE_HEIGHT + 1
+    return min(1 << (seq_tiles - 1).bit_length(), dst_tiles) * TILE_HEIGHT
+
+
+def _sdpa_decode_positions(op: Any, pos: int, paged: bool, seq_len: int, capacity: int) -> int:
+    """Positions of K/V each user's decode SDPA reads: 0..pos rounded up to the k chunk, or the chunk-aligned
+    sliding window ending at pos (get_workload_for_core), at most ``capacity``."""
+    chunk = _sdpa_decode_k_chunk(op, pos, paged, seq_len)
+    window_end = pos + 1
+    window = op.attrs.get('sliding_window_size')
+    start = (max(0, window_end - window) // chunk) * chunk if window else 0
+    return min(_round_up(window_end, chunk) - start, _round_up(capacity, TILE_HEIGHT))
+
+
+def _kv_region_traffic(cache: SimTensor, region_shape: Sequence[int], elem_size: int) -> tuple[int, int]:
+    """(elements, bytes) of the tiles of ``cache`` covering ``region_shape``, counted in the cache's own dtype and
+    capped at the whole cache's storage."""
+    region = _pad_to_tile_shape([int(d) for d in region_shape])
+    whole = _tensor_storage_shape(cache)
+    if _nelems(region) >= _nelems(whole):
+        region = whole
+    return _nelems(region), _movement_bytes(cache, region, elem_size)
+
+
+def _kv_update_perf(iTList: Sequence[SimTensor], op: Any) -> dict[str, Any]:
+    """PagedFusedUpdateCache: read-modify-write the cache tiles holding the new token, per user, head, cache."""
+    elem_size = op.attrs.get('element_size', 2)
+    k_cache, k_in, v_cache, v_in = iTList[:4]
+    kc_shape = require_shape_list(k_cache.shape, "PagedFusedUpdateCache: k_cache shape must be known")
+    vc_shape = require_shape_list(v_cache.shape, "PagedFusedUpdateCache: v_cache shape must be known")
+    k_shape = require_shape_list(k_in.shape, "PagedFusedUpdateCache: k shape must be known")
+    index = _kv_index_inputs(op, iTList[4:], ('update_idxs', 'page_table'))
+    # tt-metal: B = input dim 1 = update_idxs entries = page_table rows (paged_fused_update_cache_device_operation.cpp)
+    if 'update_idxs' in index:
+        users = _nelems(require_shape_list(index['update_idxs'].shape, "update_idxs shape must be known"))
+    elif 'page_table' in index:
+        users = _kv_dim(index['page_table'], 0, 'page_table')
+    else:
+        users = int(k_shape[-3])
+    k_elems, k_bytes = _kv_region_traffic(k_cache, [users, kc_shape[1], 1, kc_shape[-1]], elem_size)
+    v_elems, v_bytes = _kv_region_traffic(v_cache, [users, vc_shape[1], 1, vc_shape[-1]], elem_size)
+    side_elems, side_bytes = _tensor_traffic([k_in, v_in, *iTList[4:]], elem_size)
+    return {
+        'inElems': k_elems + v_elems + side_elems,
+        'outElems': k_elems + v_elems,
+        'inBytes': k_bytes + v_bytes + side_bytes,
+        'outBytes': k_bytes + v_bytes,
+        'instrs': {'mov': k_elems + v_elems},
+    }
+
+
+def _kv_fill_perf(iTList: Sequence[SimTensor], op: Any) -> dict[str, Any]:
+    """PagedFillCache: write the input's tiles into the cache (prefix length comes from the input); the cache is
+    not read."""
+    elem_size = op.attrs.get('element_size', 2)
+    cache, inp = iTList[0], iTList[1]
+    inp_shape = require_shape_list(inp.shape, "PagedFillCache: input shape must be known")
+    out_elems, out_bytes = _kv_region_traffic(cache, inp_shape, elem_size)
+    in_elems, in_bytes = _tensor_traffic(iTList[1:], elem_size)
+    return {
+        'inElems': in_elems,
+        'outElems': out_elems,
+        'inBytes': in_bytes,
+        'outBytes': out_bytes,
+        'instrs': {'mov': out_elems},
+    }
+
+
+def _kv_sdpa_decode_perf(iTList: Sequence[SimTensor], oTList: Sequence[SimTensor], op: Any,
+                         pos: int) -> dict[str, Any]:
+    """SDPA decode: read K and V for the positions each user scans (_sdpa_decode_positions, at most its cache
+    capacity); QK^T + PV MACs and softmax exp."""
+    elem_size = op.attrs.get('element_size', 2)
+    q, k_cache, v_cache = iTList[0], iTList[1], iTList[2]
+    index = _kv_index_inputs(op, iTList[3:], ('cur_pos', 'page_table'))
+    q_shape = require_shape_list(q.shape, "ScaledDotProductAttention: q shape must be known")
+    kc_shape = require_shape_list(k_cache.shape, "ScaledDotProductAttention: k_cache shape must be known")
+    vc_shape = require_shape_list(v_cache.shape, "ScaledDotProductAttention: v_cache shape must be known")
+    paged = 'page_table' in index
+    # tt-metal (sdpa_decode_device_operation.cpp): B = page_table rows when paged, else Q dim 1, which the cache batch
+    # and the cur_pos entries must equal. TT-Polaris's Q carries no batch, so a non-paged call takes the cache's.
+    if paged:
+        users = _kv_dim(index['page_table'], 0, 'page_table')
+    elif 'cur_pos' in index:
+        users = _kv_dim(index['cur_pos'], -1, 'cur_pos')
+    else:
+        users = int(kc_shape[0])
+    q_heads, head_dim = int(q_shape[-2]), int(kc_shape[-1])
+    blocks_per_user = _kv_dim(index['page_table'], -1, 'page_table') if paged else 1
+    capacity = blocks_per_user * int(kc_shape[-2])
+    positions = _sdpa_decode_positions(op, pos, paged, int(kc_shape[-2]), capacity)
+    k_elems, k_bytes = _kv_region_traffic(k_cache, [users, kc_shape[1], positions, head_dim], elem_size)
+    v_elems, v_bytes = _kv_region_traffic(v_cache, [users, vc_shape[1], positions, head_dim], elem_size)
+    side_elems, side_bytes = _tensor_traffic([q, *iTList[3:]], elem_size)
+    out_elems, out_bytes = _tensor_traffic(oTList, elem_size)
+    return {
+        'inElems': k_elems + v_elems + side_elems,
+        'outElems': out_elems,
+        'inBytes': k_bytes + v_bytes + side_bytes,
+        'outBytes': out_bytes,
+        'instrs': {'mac': 2 * users * q_heads * positions * head_dim, 'exp': users * q_heads * positions},
+    }
+
+
 def rotary_embedding_llama_sinf(iTList, oTList, op, **kwargs):
     """Shape inference for RotaryEmbeddingLlama (prefill): output = in0 (x) shape.
 
@@ -884,7 +1047,7 @@ def paged_fill_cache_sinf(iTList, oTList, op, **kwargs):
     oTList[0].shape = list(cache_shape)
     oTList[0].dtype = cache.dtype
 
-    op.perf_stats = _storage_perf(iTList, oTList, op)
+    op.perf_stats = _kv_fill_perf(iTList, op)
     return
 
 
@@ -909,7 +1072,7 @@ def paged_fused_update_cache_sinf(iTList, oTList, op, **kwargs):
     oTList[1].shape = list(v_cache_shape)
     oTList[1].dtype = v_cache.dtype
 
-    op.perf_stats = _storage_perf(iTList, oTList, op)
+    op.perf_stats = _kv_update_perf(iTList, op)
     return
 
 
@@ -988,7 +1151,8 @@ def nlp_concat_heads_decode_sinf(iTList, oTList, op, **kwargs):
 def sdpa_sinf(iTList, oTList, op, **kwargs):
     """Shape inference for ScaledDotProductAttention (prefill + decode): output = q (in0) shape.
 
-    Inputs (prefill): q, k, v. Inputs (decode/paged): q, k_cache, v_cache, cur_pos, page_table.
+    Inputs (prefill): q, k, v. Inputs (decode/paged): q, k_cache, v_cache, then cur_pos and page_table when the
+    decode builder records them (attrs ``decode``, ``has_cur_pos``, ``has_page_table``).
     Output has the same shape as q in all cases.
     """
     # Match the op-table registration ARITY_VARIADIC[3-5]: prefill=3 (q,k,v), decode/paged up to 5.
@@ -1000,6 +1164,11 @@ def sdpa_sinf(iTList, oTList, op, **kwargs):
     oTList[0].shape = list(q_shape)
     oTList[0].dtype = Q.dtype
 
+    # Decode form (the decode builders set attrs['decode']) with a declared position: region sizing.
+    pos = _kv_cache_pos(Q) if op.attrs.get('decode') else None
+    if pos is not None:
+        op.perf_stats = _kv_sdpa_decode_perf(iTList, oTList, op, pos)
+        return
     op.perf_stats = _storage_perf(iTList, oTList, op)
     return
 
