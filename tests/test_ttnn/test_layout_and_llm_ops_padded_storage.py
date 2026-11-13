@@ -6,7 +6,8 @@
 Layout ops: Tilize, TilizeWithValPadding, Untilize, UntilizeWithUnpadding (block-float untilizes to bf16),
 Typecast and Concat. LLM ops: ConcatHeads, CreateQKVHeads, RotaryEmbeddingLlama(+FusedQK),
 NLP{Create,Concat}HeadsDecode, SDPA, PagedFusedUpdateCache, PagedFillCache, PlusOne, ManualSeed and
-Sampling. Also the order in which the builders and their public wrappers resolve the output dtype.
+Sampling (the KV-cache region sizing of PagedFusedUpdateCache, PagedFillCache and decode SDPA is
+in test_kv_cache_poc_perf.py). Also the order in which the builders and their public wrappers resolve the output dtype.
 
 TILE tensors are counted on whole 32x32 tiles (last two dims rounded up) on both the input and the
 output side; ROW_MAJOR tensors are counted on their logical shape. Expected values are derived by hand.
@@ -298,35 +299,6 @@ def test_sdpa_prefill_counts_padded():
 
 
 # ---- Decode bookkeeping and KV cache ------------------------------------------------------------
-@pytest.mark.unit
-def test_paged_fused_update_cache_bfp8_tiles():
-    """bfp8 caches [4,8,32,128] = 4*8*1*4 = 128 tiles each; k, v [1,1,32,128] = 4 tiles each; int32
-    row-major update index (1 element) and page table (4 elements). Both caches are written."""
-    d = _dev()
-    rm = Layout.ROW_MAJOR_LAYOUT
-    paged_fused_update_cache_op(
-        _b8(d, [4, 8, 32, 128], "kc"), _b8(d, [1, 1, 32, 128], "k"),
-        _b8(d, [4, 8, 32, 128], "vc"), _b8(d, [1, 1, 32, 128], "v"),
-        update_idxs_tensor=_t(d, [1, 1, 1, 1], "upd", DataType.INT32, rm),
-        page_table=_t(d, [1, 1, 1, 4], "pt", DataType.INT32, rm))
-    p = _perf(d, "PagedFusedUpdateCache")
-    assert p["inElems"] == 2 * 4 * 8 * 32 * 128 + 2 * 32 * 128 + 1 + 4
-    assert p["inBytes"] == 2 * 128 * BFP8_TILE + 2 * 4 * BFP8_TILE + 1 * 4 + 4 * 4 == 287252
-    assert p["outElems"] == 2 * 4 * 8 * 32 * 128
-    assert p["outBytes"] == 2 * 128 * BFP8_TILE == 278528
-
-
-@pytest.mark.unit
-def test_paged_fill_cache_bfp8_tiles():
-    """bfp8 cache [4,8,32,128] = 128 tiles; bfp8 input [1,8,20,128]: 20 rows pad to 32, 8 x 4 = 32 tiles."""
-    d = _dev()
-    paged_fill_cache_op(_b8(d, [4, 8, 32, 128], "cache"), _b8(d, [1, 8, 20, 128], "x"))
-    p = _perf(d, "PagedFillCache")
-    assert p["inElems"] == 4 * 8 * 32 * 128 + 8 * 32 * 128
-    assert p["inBytes"] == 128 * BFP8_TILE + 32 * BFP8_TILE == 174080
-    assert p["outBytes"] == 128 * BFP8_TILE == 139264
-
-
 @pytest.mark.unit
 def test_manual_seed_counts_row_major_uint32():
     d = _dev()
