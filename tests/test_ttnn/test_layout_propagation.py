@@ -144,6 +144,57 @@ def test_untilize_output_dtype(in_dt, out_dt):
     assert out._ttnn_dtype == out_dt
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize('in_dt,out_dt', [
+    (ttnn.bfloat8_b, ttnn.bfloat16),
+    (ttnn.bfloat16, ttnn.bfloat16),
+    (ttnn.uint32, ttnn.uint32),
+])
+def test_untilize_with_unpadding_output_dtype(in_dt, out_dt):
+    """untilize_with_unpadding follows the same rule as untilize (tt-metal untilize_with_unpadding.cpp calls
+    untilize_output_dtype): BFLOAT8_B -> BFLOAT16, else unchanged."""
+    device = _make_device()
+    x = ttnn.zeros([1, 1, 32, 128], dtype=in_dt, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.untilize_with_unpadding(x, [0, 0, 29, 99])
+    assert out._ttnn_dtype == out_dt
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('call', [
+    lambda x: ttnn.untilize(x),
+    lambda x: ttnn.untilize_with_unpadding(x, [0, 0, 29, 99]),
+    lambda x: ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT),
+], ids=['untilize', 'untilize_with_unpadding', 'to_layout'])
+def test_untilize_bfloat4_b_raises(call):
+    """tt-metal keeps BFLOAT4_B on untilize, and TensorSpec rejects a BFLOAT4_B ROW_MAJOR tensor (block-float is
+    TILE only), so every untilize entry point raises instead of inventing a BFLOAT16 output."""
+    device = _make_device()
+    x = ttnn.zeros([1, 1, 32, 128], dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, device=device)
+    with pytest.raises(RuntimeError, match="BFLOAT4_B"):
+        call(x)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('in_dt,reshape_typecast,out_dt', [
+    (DataType.BFLOAT8_B, False, DataType.BFLOAT16),
+    (DataType.BFLOAT8_B, True, DataType.BFLOAT16),
+    (DataType.BFLOAT4_B, True, DataType.BFLOAT16),   # ttnn.reshape typecasts block-float to bf16 first
+    (DataType.BFLOAT16, False, DataType.BFLOAT16),
+    (DataType.UINT32, True, DataType.UINT32),
+    (None, False, None),
+])
+def test_untilize_output_dtype_rule(in_dt, reshape_typecast, out_dt):
+    from ttsim.front.ttnn.ttnn_shim import untilize_output_dtype
+    assert untilize_output_dtype(in_dt, reshape_typecast=reshape_typecast) == out_dt
+
+
+@pytest.mark.unit
+def test_untilize_output_dtype_rule_rejects_bfloat4_b():
+    from ttsim.front.ttnn.ttnn_shim import untilize_output_dtype
+    with pytest.raises(RuntimeError, match="BFLOAT4_B"):
+        untilize_output_dtype(DataType.BFLOAT4_B)
+
+
 # ---------------------------------------------------------------------------
 # matmul / linear — output follows the (TILE) activation
 #
