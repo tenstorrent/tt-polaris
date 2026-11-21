@@ -53,7 +53,7 @@ packages:
     -   name: Wormhole
         instances:
         -   name: n150
-            operator_lookup_file: whb0_n150_llama3_lut_v1.yaml
+            operator_lookup_file: __ext/hlm-lut/whb0_n150_llama3_lut_v1.yaml
             # Worker (Tensix) core grid as (columns, rows): 8 x 8 = 64 cores on n150, i.e. what tt-metal's
             # device.compute_with_storage_grid_size() reports. Same value as config/tt_wh.yaml (#561).
             # All 43 rows of the n150 llama3 dual-mode prefill capture
