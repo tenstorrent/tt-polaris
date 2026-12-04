@@ -1390,7 +1390,50 @@ def untilize_with_unpadding(input_tensor, output_tensor_end, memory_config=None,
 # Layout operator APIs (SimOp-only; no execution, no _tracker)
 # =============================================================================
 
-def tilize_op(input_tensor, use_multicore=True, element_size=2, memory_config=None):
+def _set_output_dtype(out_tensor, output_dtype) -> None:
+    """Tag ``out_tensor`` with an explicit output dtype (a ``DataType`` sets the TT dtype too); ``None`` keeps it."""
+    if output_dtype is None:
+        return
+    if isinstance(output_dtype, DataType):
+        out_tensor._ttnn_dtype = output_dtype
+        out_tensor.dtype = output_dtype.to_numpy
+    else:
+        out_tensor.dtype = output_dtype
+
+
+def _untilize_output_dtype(input_tensor):
+    """Output TT dtype of an untilize: block-float has no row-major form, so a bfp8 / bfp4 TILE input
+    untilizes to bf16 (the captures record BFLOAT8_B TILE -> BFLOAT16 ROW_MAJOR for Untilize and
+    UntilizeWithUnpadding). Any other input keeps its dtype (None: propagate it)."""
+    if getattr(input_tensor, '_ttnn_dtype', None) in (DataType.BFLOAT8_B, DataType.BFLOAT4_B):
+        return DataType.BFLOAT16
+    return None
+
+
+def _run_perf_counts(opobj, inputs, outputs, *, dtype_sources=None, output_dtype=None, keep_padding_of=None):
+    """Count an op's perf with its output TT dtypes resolved first, then finish its outputs.
+
+    The storage-byte count reads each output's TT dtype, so dtypes are resolved BEFORE get_perf_counts:
+    an explicit ``output_dtype`` (a wrapper's dtype= / output_dtype=) wins, and _propagate_ttnn_dtype fills
+    only an unset one. ``dtype_sources`` lists (sources, targets) pairs when outputs take their dtype from
+    particular inputs (default: every input to every output). Shape inference resets each output's numpy
+    dtype to its input's, so an explicit dtype is applied again after counting. ``keep_padding_of`` is the
+    input whose storage a data-movement output keeps: its padded shape is carried over (set_shape inside
+    get_perf_counts recomputes the padded shape from the logical shape and layout)."""
+    for out in outputs:
+        _set_output_dtype(out, output_dtype)
+    for sources, targets in (dtype_sources if dtype_sources is not None else [(inputs, outputs)]):
+        _propagate_ttnn_dtype(list(sources), list(targets))
+    opobj.get_perf_counts(inputs, outputs)
+    for out in outputs:
+        _set_output_dtype(out, output_dtype)
+    if keep_padding_of is not None:
+        for out in outputs:
+            out.keep_padded_shape_of(keep_padding_of)
+    opobj.update_tensor_counts(inputs, outputs)
+
+
+def tilize_op(input_tensor, use_multicore=True, element_size=2, memory_config=None, output_dtype=None):
     """
     Create a Tilize SimOp and output tensor (tracking-only; no execution).
     Output logical shape = input shape; padded = last two dims rounded up to tile.
@@ -1436,9 +1479,7 @@ def tilize_op(input_tensor, use_multicore=True, element_size=2, memory_config=No
         'attrs': {'use_multicore': use_multicore, 'element_size': element_size},
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts([input_tensor], [out_tensor])
-    opobj.update_tensor_counts([input_tensor], [out_tensor])
-    _propagate_ttnn_dtype([input_tensor], [out_tensor])
+    _run_perf_counts(opobj, [input_tensor], [out_tensor], output_dtype=output_dtype)
     if memory_config is not None:
         out_tensor._memory_config = memory_config
     input_tensor.device.add_op(opobj)
@@ -1475,9 +1516,7 @@ def untilize_op(input_tensor, use_multicore=True, use_pack_untilize=True, elemen
         },
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts([input_tensor], [out_tensor])
-    opobj.update_tensor_counts([input_tensor], [out_tensor])
-    _propagate_ttnn_dtype([input_tensor], [out_tensor])
+    _run_perf_counts(opobj, [input_tensor], [out_tensor], output_dtype=_untilize_output_dtype(input_tensor))
     if memory_config is not None:
         out_tensor._memory_config = memory_config
     input_tensor.device.add_op(opobj)
@@ -1486,7 +1525,7 @@ def untilize_op(input_tensor, use_multicore=True, use_pack_untilize=True, elemen
 
 def tilize_with_val_padding_op(input_tensor, output_padded_shape, pad_value,
                                 use_multicore=True, element_size=2, memory_config=None,
-                                output_logical_shape=None):
+                                output_logical_shape=None, output_dtype=None):
     """
     Create a TilizeWithValPadding SimOp and output tensor (tracking-only; no execution).
     output_padded_shape and pad_value are stored in op attrs.
@@ -1528,9 +1567,7 @@ def tilize_with_val_padding_op(input_tensor, output_padded_shape, pad_value,
         'attrs': attrs,
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts([input_tensor], [out_tensor])
-    opobj.update_tensor_counts([input_tensor], [out_tensor])
-    _propagate_ttnn_dtype([input_tensor], [out_tensor])
+    _run_perf_counts(opobj, [input_tensor], [out_tensor], output_dtype=output_dtype)
     if memory_config is not None:
         out_tensor._memory_config = memory_config
     input_tensor.device.add_op(opobj)
@@ -1734,6 +1771,8 @@ def ttnn_reshape(tensor, shape, arg3=None, memory_config=None, sub_core_grids=No
                 )
             pv = _pad_value_for_tilize_dtype(tensor.dtype)
             elem_sz = u.element_size() if hasattr(u, 'element_size') else 2
+            # A reshape keeps the tensor's dtype: the untilize step may widen a block-float input to
+            # bf16 (row-major block-float does not exist), so the re-tilize converts back to the input's.
             out_t = tilize_with_val_padding_op(
                 u,
                 pad_to_tile_shape(phys_list)._shape,
@@ -1742,6 +1781,7 @@ def ttnn_reshape(tensor, shape, arg3=None, memory_config=None, sub_core_grids=No
                 element_size=elem_sz,
                 memory_config=mc,
                 output_logical_shape=logical_list,
+                output_dtype=getattr(tensor, '_ttnn_dtype', None),
             )
             if should_execute:
                 return out_exec
@@ -1849,9 +1889,7 @@ def untilize_with_unpadding_op(input_tensor, output_shape,
         'attrs': attrs_dict,
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts([input_tensor], [out_tensor])
-    opobj.update_tensor_counts([input_tensor], [out_tensor])
-    _propagate_ttnn_dtype([input_tensor], [out_tensor])
+    _run_perf_counts(opobj, [input_tensor], [out_tensor], output_dtype=_untilize_output_dtype(input_tensor))
     # Memory config propagation: explicit kwarg wins; otherwise inherit the input's
     # memory_config so direct callers (e.g. BH ViT patch embeddings) don't silently
     # land in DRAM_INTERLEAVED when the HW path is L1_INTERLEAVED.  Mirrors
@@ -2042,10 +2080,8 @@ def to_layout(tensor, layout, dtype=None, memory_config=None, sub_core_grids=Non
                         use_multicore=True,
                         element_size=element_size,
                         memory_config=output_memory_config,
+                        output_dtype=dtype if isinstance(dtype, DataType) else None,
                     )
-                    if dtype is not None and isinstance(dtype, DataType):
-                        out._ttnn_dtype = dtype
-                        out.dtype = dtype.to_numpy
                     return out
                 else:
                     # Not using tilize_op: input is not a ttsim Tensor (e.g. TensorProxy) or has no device; preserve API with tracker + manual tensor.
@@ -2139,15 +2175,12 @@ def to_layout(tensor, layout, dtype=None, memory_config=None, sub_core_grids=Non
                             padded_output_shape._shape,
                         )
                         elem_sz = tensor.element_size() if hasattr(tensor, 'element_size') else 2
+                        # Honour the `dtype` kwarg in track-only mode, as the tilize_op branch above does.
                         out = tilize_with_val_padding_op(
                             tensor, padded_output_shape._shape, pad_value,
                             use_multicore=True, element_size=elem_sz, memory_config=output_memory_config,
+                            output_dtype=dtype if isinstance(dtype, DataType) else None,
                         )
-                        # Symmetry with the no-padding-change tilize_op branch above:
-                        # honor the `dtype` kwarg in track-only mode by tagging
-                        # ``_ttnn_dtype`` on the SimOp output.
-                        if dtype is not None and isinstance(dtype, DataType):
-                            out._ttnn_dtype = dtype
                         return out
                     else:
                         if should_track:
@@ -2174,14 +2207,12 @@ def to_layout(tensor, layout, dtype=None, memory_config=None, sub_core_grids=Non
                             pad_value,
                         )
                         elem_sz = tensor.element_size() if hasattr(tensor, 'element_size') else 2
+                        # Honour the `dtype` kwarg in track-only mode, as the tilize_op branch above does.
                         out = tilize_with_val_padding_op(
-                            tensor, padded_output_shape._shape, pad_value, use_multicore=True, element_size=elem_sz, memory_config=output_memory_config
+                            tensor, padded_output_shape._shape, pad_value, use_multicore=True, element_size=elem_sz,
+                            memory_config=output_memory_config,
+                            output_dtype=dtype if isinstance(dtype, DataType) else None,
                         )
-                        # Symmetry with the no-padding-change tilize_op branch above:
-                        # honor the `dtype` kwarg in track-only mode by tagging
-                        # ``_ttnn_dtype`` on the SimOp output.
-                        if dtype is not None and isinstance(dtype, DataType):
-                            out._ttnn_dtype = dtype
                         return out
                     else:
                         # Not using tilize_with_val_padding_op: input is not a ttsim Tensor or has no device; preserve API with tracker + manual tensor.
@@ -2325,7 +2356,7 @@ def tilize_with_zero_padding(input_tensor, memory_config=None, output_dtype=None
 # Shard layout operator shims + SimOp graph builders
 # =============================================================================
 
-def interleaved_to_sharded_op(input_tensor, memory_config=None, element_size=2):
+def interleaved_to_sharded_op(input_tensor, memory_config=None, element_size=2, output_dtype=None):
     """Create an InterleavedToSharded SimOp (tracking-only; no execution)."""
     assert input_tensor.device is not None, "interleaved_to_sharded_op requires input_tensor on device"
     op_name = generate_new_op_name()
@@ -2359,9 +2390,7 @@ def interleaved_to_sharded_op(input_tensor, memory_config=None, element_size=2):
         },
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts([input_tensor], [out_tensor])
-    opobj.update_tensor_counts([input_tensor], [out_tensor])
-    _propagate_ttnn_dtype([input_tensor], [out_tensor])
+    _run_perf_counts(opobj, [input_tensor], [out_tensor], output_dtype=output_dtype, keep_padding_of=input_tensor)
     if memory_config is not None:
         out_tensor._memory_config = memory_config
     input_tensor.device.add_op(opobj)
@@ -2385,14 +2414,8 @@ def interleaved_to_sharded(input_tensor, memory_config=None, output_dtype=None):
 
     if should_track and input_tensor.device is not None and isinstance(input_tensor, Tensor):
         elem_sz = input_tensor.element_size() if hasattr(input_tensor, 'element_size') else 2
-        out_tensor = interleaved_to_sharded_op(input_tensor, memory_config=memory_config, element_size=elem_sz)
-        if output_dtype is not None:
-            if isinstance(output_dtype, DataType):
-                out_tensor._ttnn_dtype = output_dtype
-                out_tensor.dtype = output_dtype.to_numpy
-            else:
-                out_tensor.dtype = output_dtype
-        return out_tensor
+        return interleaved_to_sharded_op(input_tensor, memory_config=memory_config, element_size=elem_sz,
+                    output_dtype=output_dtype)
 
     if should_track:
         elem_sz = input_tensor.element_size() if hasattr(input_tensor, 'element_size') else 2
@@ -2423,7 +2446,7 @@ def interleaved_to_sharded(input_tensor, memory_config=None, output_dtype=None):
     )
 
 
-def sharded_to_interleaved_op(input_tensor, memory_config=None, element_size=2):
+def sharded_to_interleaved_op(input_tensor, memory_config=None, element_size=2, output_dtype=None):
     """Create a ShardedToInterleaved SimOp (tracking-only; no execution)."""
     assert input_tensor.device is not None, "sharded_to_interleaved_op requires input_tensor on device"
     op_name = generate_new_op_name()
@@ -2457,9 +2480,7 @@ def sharded_to_interleaved_op(input_tensor, memory_config=None, element_size=2):
         },
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts([input_tensor], [out_tensor])
-    opobj.update_tensor_counts([input_tensor], [out_tensor])
-    _propagate_ttnn_dtype([input_tensor], [out_tensor])
+    _run_perf_counts(opobj, [input_tensor], [out_tensor], output_dtype=output_dtype, keep_padding_of=input_tensor)
     if memory_config is not None:
         out_tensor._memory_config = memory_config
     else:
@@ -2506,9 +2527,7 @@ def copy_op(input_tensor, memory_config, element_size=2):
         },
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts([input_tensor], [out_tensor])
-    opobj.update_tensor_counts([input_tensor], [out_tensor])
-    _propagate_ttnn_dtype([input_tensor], [out_tensor])
+    _run_perf_counts(opobj, [input_tensor], [out_tensor], keep_padding_of=input_tensor)
     out_tensor._memory_config = memory_config
     input_tensor.device.add_op(opobj)
     return out_tensor
@@ -2522,14 +2541,8 @@ def sharded_to_interleaved(input_tensor, memory_config=None, output_dtype=None):
 
     if should_track and input_tensor.device is not None and isinstance(input_tensor, Tensor):
         elem_sz = input_tensor.element_size() if hasattr(input_tensor, 'element_size') else 2
-        out_tensor = sharded_to_interleaved_op(input_tensor, memory_config=memory_config, element_size=elem_sz)
-        if output_dtype is not None:
-            if isinstance(output_dtype, DataType):
-                out_tensor._ttnn_dtype = output_dtype
-                out_tensor.dtype = output_dtype.to_numpy
-            else:
-                out_tensor.dtype = output_dtype
-        return out_tensor
+        return sharded_to_interleaved_op(input_tensor, memory_config=memory_config, element_size=elem_sz,
+                    output_dtype=output_dtype)
 
     if should_track:
         elem_sz = input_tensor.element_size() if hasattr(input_tensor, 'element_size') else 2
@@ -2610,9 +2623,7 @@ def reshard_op(input_tensor, memory_config=None, element_size=2):
         },
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts([input_tensor], [out_tensor])
-    opobj.update_tensor_counts([input_tensor], [out_tensor])
-    _propagate_ttnn_dtype([input_tensor], [out_tensor])
+    _run_perf_counts(opobj, [input_tensor], [out_tensor], keep_padding_of=input_tensor)
     if memory_config is not None:
         out_tensor._memory_config = memory_config
     input_tensor.device.add_op(opobj)
@@ -2809,9 +2820,7 @@ def nlp_concat_heads_op(input_tensor, memory_config=None, element_size=2):
         'attrs': {'element_size': element_size},
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts([input_tensor], [out_tensor])
-    opobj.update_tensor_counts([input_tensor], [out_tensor])
-    _propagate_ttnn_dtype([input_tensor], [out_tensor])
+    _run_perf_counts(opobj, [input_tensor], [out_tensor])
 
     # nlp_concat_heads always produces L1_BLOCK_SHARDED output on hardware regardless of input.
     out_tensor._memory_config = memory_config if memory_config is not None else MemoryConfig(
@@ -2975,9 +2984,7 @@ def nlp_create_qkv_heads_op(input_tensor, kv_input_tensor=None, *,
     }
     opobj = SimOp(opinfo)
     out_tensors = [q_tensor, k_tensor, v_tensor]
-    opobj.get_perf_counts(in_tensors, out_tensors)
-    opobj.update_tensor_counts(in_tensors, out_tensors)
-    _propagate_ttnn_dtype(in_tensors, out_tensors)
+    _run_perf_counts(opobj, in_tensors, out_tensors)
 
     out_mc = memory_config if memory_config is not None else MemoryConfig(
         TensorMemoryLayout.HEIGHT_SHARDED, BufferType.L1,
@@ -3182,9 +3189,7 @@ def rotary_embedding_llama_op(x, cos, sin, trans_mat, is_decode_mode=False,
         'attrs': {'is_decode_mode': bool(is_decode_mode), 'element_size': element_size},
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts(in_tensors, [out_tensor])
-    opobj.update_tensor_counts(in_tensors, [out_tensor])
-    _propagate_ttnn_dtype([x], [out_tensor])
+    _run_perf_counts(opobj, in_tensors, [out_tensor], dtype_sources=[([x], [out_tensor])])
     out_tensor._memory_config = memory_config if memory_config is not None else getattr(x, '_memory_config', None)
     x.device.add_op(opobj)
     return out_tensor
@@ -3218,10 +3223,7 @@ def rotary_embedding_llama_fused_qk_op(q, k, cos, sin, trans_mat,
     }
     opobj = SimOp(opinfo)
     out_tensors = [q_out, k_out]
-    opobj.get_perf_counts(in_tensors, out_tensors)
-    opobj.update_tensor_counts(in_tensors, out_tensors)
-    _propagate_ttnn_dtype([q], [q_out])
-    _propagate_ttnn_dtype([k], [k_out])
+    _run_perf_counts(opobj, in_tensors, out_tensors, dtype_sources=[([q], [q_out]), ([k], [k_out])])
     if memory_config is not None:
         q_out._memory_config = memory_config
         k_out._memory_config = memory_config
@@ -3260,9 +3262,7 @@ def paged_fill_cache_op(cache, input_tensor, page_table=None, batch_idx=0,
         'attrs': {'batch_idx': batch_idx, 'element_size': element_size},
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts(in_tensors, [out_tensor])
-    opobj.update_tensor_counts(in_tensors, [out_tensor])
-    _propagate_ttnn_dtype([cache], [out_tensor])
+    _run_perf_counts(opobj, in_tensors, [out_tensor], dtype_sources=[([cache], [out_tensor])])
     out_tensor._memory_config = memory_config if memory_config is not None else getattr(cache, '_memory_config', None)
     cache.device.add_op(opobj)
     return out_tensor
@@ -3292,9 +3292,7 @@ def manual_seed_op(seeds, user_ids=None, sub_core_grids=None, element_size=2):
         'attrs': {'element_size': element_size},
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts(in_tensors, [out_tensor])
-    opobj.update_tensor_counts(in_tensors, [out_tensor])
-    _propagate_ttnn_dtype([seeds], [out_tensor])
+    _run_perf_counts(opobj, in_tensors, [out_tensor], dtype_sources=[([seeds], [out_tensor])])
     seeds.device.add_op(opobj)
     return out_tensor
 
@@ -3335,9 +3333,7 @@ def sampling_op(topk_values, topk_indices, k=None, p=None, temp=None,
         'attrs': {'element_size': element_size},
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts(in_tensors, [out_tensor])
-    opobj.update_tensor_counts(in_tensors, [out_tensor])
-    _propagate_ttnn_dtype([topk_indices], [out_tensor])
+    _run_perf_counts(opobj, in_tensors, [out_tensor], dtype_sources=[([topk_indices], [out_tensor])])
     topk_values.device.add_op(opobj)
     return out_tensor
 
@@ -3370,10 +3366,7 @@ def paged_fused_update_cache_op(k_cache, k, v_cache, v, update_idxs_tensor=None,
     }
     opobj = SimOp(opinfo)
     out_tensors = [k_out, v_out]
-    opobj.get_perf_counts(in_tensors, out_tensors)
-    opobj.update_tensor_counts(in_tensors, out_tensors)
-    _propagate_ttnn_dtype([k_cache], [k_out])
-    _propagate_ttnn_dtype([v_cache], [v_out])
+    _run_perf_counts(opobj, in_tensors, out_tensors, dtype_sources=[([k_cache], [k_out]), ([v_cache], [v_out])])
     if memory_config is not None:
         k_out._memory_config = memory_config
         v_out._memory_config = memory_config
@@ -3436,9 +3429,7 @@ def nlp_create_qkv_heads_decode_op(input_tensor, *, num_heads, num_kv_heads=None
     }
     opobj = SimOp(opinfo)
     out_tensors = [q_tensor, k_tensor, v_tensor]
-    opobj.get_perf_counts([input_tensor], out_tensors)
-    opobj.update_tensor_counts([input_tensor], out_tensors)
-    _propagate_ttnn_dtype([input_tensor], out_tensors)
+    _run_perf_counts(opobj, [input_tensor], out_tensors)
     out_mc = memory_config if memory_config is not None else MemoryConfig(
         TensorMemoryLayout.HEIGHT_SHARDED, BufferType.L1,
     )
@@ -3476,9 +3467,7 @@ def nlp_concat_heads_decode_op(input_tensor, num_heads=None, memory_config=None,
         'attrs': {'num_heads': num_heads, 'element_size': element_size},
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts([input_tensor], [out_tensor])
-    opobj.update_tensor_counts([input_tensor], [out_tensor])
-    _propagate_ttnn_dtype([input_tensor], [out_tensor])
+    _run_perf_counts(opobj, [input_tensor], [out_tensor])
     out_tensor._memory_config = memory_config if memory_config is not None else MemoryConfig(
         TensorMemoryLayout.WIDTH_SHARDED, BufferType.L1,
     )
@@ -3518,9 +3507,7 @@ def scaled_dot_product_attention_op(q, k, v, *extra_inputs, memory_config=None,
         'attrs': op_attrs,
     }
     opobj = SimOp(opinfo)
-    opobj.get_perf_counts(in_tensors, [out_tensor])
-    opobj.update_tensor_counts(in_tensors, [out_tensor])
-    _propagate_ttnn_dtype([q], [out_tensor])
+    _run_perf_counts(opobj, in_tensors, [out_tensor], dtype_sources=[([q], [out_tensor])])
     # SDPA materializes a fresh output; on HW it is DRAM-interleaved (it does NOT preserve the
     # sharded q layout — cf. tt_transformers attention.py decode: sdpa-decode output is DRAM-
     # interleaved, then interleaved_to_sharded for concat-heads). Inheriting q's (height-sharded)
