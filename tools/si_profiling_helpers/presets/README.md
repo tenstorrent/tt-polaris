@@ -125,11 +125,11 @@ and minor spelling variants still pass.
 | `llama3/run-llama3ref-prefill-b32-bh.sh` | BH | upstream tt-metal llama3, batch-32 (prefill phase) |
 | `llama3/run-llama3ref-decode-b1-wh.sh`   | WH | upstream tt-metal llama3, batch-1 (decode phase) — batch-matched to the b1 dual |
 | `llama3/run-llama3ref-decode-b1-bh.sh`   | BH | upstream tt-metal llama3, batch-1 (decode phase) — batch-matched to the b1 dual |
-| `llama3/run-llama3ref-prefill-b1-wh.sh`  | WH | upstream tt-metal llama3, batch-1 (prefill phase) — ⛔ blocked, see below |
+| `llama3/run-llama3ref-prefill-b1-wh.sh`  | WH | upstream tt-metal llama3, batch-1 (prefill phase) — ⛔ full model blocked; runs with `NUM_LAYERS=1`..`6`, see below |
 | `llama3/run-llama3ref-prefill-b1-bh.sh`  | BH | upstream tt-metal llama3, batch-1 (prefill phase) |
 | `llama3/run-llama3dual-decode-wh.sh`  | WH | TT-Polaris dual-mode llama3, batch-1 (decode phase) |
 | `llama3/run-llama3dual-decode-bh.sh`  | BH | TT-Polaris dual-mode llama3, batch-1 (decode phase) |
-| `llama3/run-llama3dual-prefill-wh.sh` | WH | TT-Polaris dual-mode llama3, batch-1 (prefill phase) — ⛔ blocked, see below |
+| `llama3/run-llama3dual-prefill-wh.sh` | WH | TT-Polaris dual-mode llama3, batch-1 (prefill phase) |
 | `llama3/run-llama3dual-prefill-bh.sh` | BH | TT-Polaris dual-mode llama3, batch-1 (prefill phase) |
 
 `check_arch.sh` is a sourced helper, not a run-script (see "Arch matching").
@@ -147,7 +147,12 @@ p100a and n150); `--mode` splits the run into its decode and prefill phases for 
 **Every other knob is left at the marked case's default** — no `--num_layers`,
 `--max_generated_tokens`, `--batch_size`, `--paged_attention`, `--use_prefetcher`, or seq_len. The
 reference must run the *complete* command; earlier `--num_layers 1 --max_generated_tokens 1` trial
-limits have been dropped and must not be re-added.
+limits have been dropped and must not be re-added to the command.
+
+The one exception is opt-in and off by default: the batch-1 prefill ref presets
+(`run-llama3ref-prefill-b1-{bh,wh}.sh`) append `--num_layers=$NUM_LAYERS` and
+`--max_generated_tokens=$MAX_GEN` only when those environment variables are set, and then tag the RUNID
+(`…-b1-l<n>-t<n>-…`). On WH, `NUM_LAYERS` 1 to 6 runs without running out of memory.
 
 > **Why the scripts wrap the `-k` value in nested quotes** (`-k '"performance and batch-32"'`): tracy's
 > report mode re-joins its argv with spaces and re-runs the command under `shell=True`
@@ -169,4 +174,4 @@ carries the batch tag (`b32` / `b1`) so captures at different batches don't coll
 | BH p100a | decode  | ✅ unblocked |
 | BH p100a | prefill | ✅ unblocked |
 | WH n150  | decode  | ✅ unblocked |
-| WH n150  | prefill | ⛔ **BLOCKED** — the WH prefill phase currently fails NoC-trace capture. This is a NoC-trace tooling issue (raised and owned by the user), **not** worked around by limiting the command. The WH prefill presets (`run-llama3ref-prefill-b32-wh.sh`, `run-llama3ref-prefill-b1-wh.sh`, `run-llama3dual-prefill-wh.sh`) carry a matching block/note; run them only after the issue is resolved, then remove the flag. |
+| WH n150  | prefill | ⛔ **BLOCKED** for the full-model command — the WH prefill phase fails NoC-trace capture. This is a NoC-trace tooling issue (raised and owned by the user). The full-model WH prefill ref presets (`run-llama3ref-prefill-b32-wh.sh`, and `run-llama3ref-prefill-b1-wh.sh` without `NUM_LAYERS`) refuse to run unless `ALLOW_WH_PREFILL=1`; run them only after the issue is resolved, then remove the guard. `NUM_LAYERS` 1 to 6 runs without running out of memory, so `run-llama3ref-prefill-b1-wh.sh` with `NUM_LAYERS=1`..`6` and `run-llama3dual-prefill-wh.sh` (1 layer) are not blocked. |
