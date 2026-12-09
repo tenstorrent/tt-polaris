@@ -7,6 +7,11 @@ from ttsim.config import parse_xlsx_config, \
     get_arspec_from_yaml, get_wlspec_from_yaml, get_wlmapspec_from_yaml
 from ttsim.front.onnx.onnx2nx import onnx2graph
 from math import exp
+from pathlib import Path
+
+import yaml
+
+REPO = Path(__file__).resolve().parent.parent
 
 
 @pytest.mark.unit
@@ -203,3 +208,28 @@ def test_memory_transfer_rate_validation():
     assert memory_default.transfer_rate_GTs == 2.0
     assert memory_default.stacks == 1
     assert memory_default.data_rate == 1
+
+
+def _operator_lookup_files(node):
+    """Every operator_lookup_file value in a parsed arch config."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == 'operator_lookup_file':
+                yield value
+            else:
+                yield from _operator_lookup_files(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _operator_lookup_files(item)
+
+
+@pytest.mark.unit
+def test_operator_lookup_files_resolve():
+    # A missing non-LFC lookup file only logs a warning (ttsim/back/device.py), and the run then
+    # projects analytically with exit code 0. Every config must name an LFC path or a repo file.
+    unresolved = []
+    for cfg in sorted((REPO / 'config').glob('*.yaml')):
+        for lut in _operator_lookup_files(yaml.safe_load(cfg.read_text())):
+            if not (isinstance(lut, str) and (lut.startswith('lfc://') or (REPO / lut).is_file())):
+                unresolved.append(f'{cfg.name}: {lut!r}')
+    assert not unresolved, f'operator_lookup_file is neither lfc:// nor a repo file: {unresolved}'
