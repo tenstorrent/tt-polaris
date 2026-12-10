@@ -57,13 +57,14 @@ ipblocks:
         size_GB   : 4
         transfer_rate_GTs : 16.0
 
-# llama3 per-workload arch config: p100a points at the llama3-specific full-arity LUT
-# (bh_p100a_llama3_lut_v9: decode and prefill). VGG/ViT keep the shared p100a lookup file via config/tt_bh.yaml.
+# llama3 per-workload arch config: p100a points at the llama3-specific full-arity LUT (bh_p100a_llama3_lut_v10:
+# the v8 decode entries plus the tt-metal 63a26a7 prefill capture 261202). VGG/ViT keep the shared
+# p100a lookup file via config/tt_bh.yaml.
 packages:
     -   name: Blackhole
         instances:
         -   name: p100a
-            operator_lookup_file: lfc://hlm-lut/bh_p100a_llama3_lut_v9.yaml
+            operator_lookup_file: lfc://hlm-lut/bh_p100a_llama3_lut_v10.yaml
             # Worker (Tensix) core grid as (columns, rows): 11 x 10 = 110 cores on p100a, i.e. what tt-metal's
             # device.compute_with_storage_grid_size() reports.
             # Source: tt-metal/tt_metal/core_descriptors/blackhole_140_arch.yaml, compute_with_storage_grid_range per
@@ -85,7 +86,7 @@ packages:
             # SimConfig.compute_units(), which sets compute throughput and is also the lookup's core_count
             # when operator_lookup_core_count is unset (tools/perf_lookup/lookup_operator_perf.py,
             # resolve_operator_lookup_core_count). core_count is only used to evaluate a LUT row's curve at the
-            # device's core count; bh_p100a_llama3_lut_v9.yaml embeds no curve data (53 single, 10 hybrid entries) and
+            # device's core count; bh_p100a_llama3_lut_v10.yaml embeds no curve data (57 single, 10 hybrid entries) and
             # operator_lookup_hybrid_curve is unset, so a LUT hit yields the table's own msecs.
             compute_grid_size: [11, 10]
             ipgroups:

@@ -214,7 +214,7 @@ class Attention:
         q_heads_8b = ttnn.typecast(q_heads, dtype=self.prefill_activation_dtype or ttnn.bfloat8_b)
         ttnn.deallocate(q_heads)
         # sdpa_prefill_compute_kernel_cfg = compute_kernel_config_hifi4 (DecodersPrecision SDPA_PREFILL =
-        # HIFI4) and get_attn_sdpa_program_config(PREFILL), tt-metal f8c634a. The shim ignores
+        # HIFI4) and get_attn_sdpa_program_config(PREFILL), tt-metal 63a26a7. The shim ignores
         # compute_kernel_config for SDPA.
         attn_output = ttnn.transformer.scaled_dot_product_attention(
             q_heads_8b, k_heads_8b, v_heads_8b, is_causal=True, scale=self.scale,

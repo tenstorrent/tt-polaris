@@ -216,7 +216,7 @@ class ModelArgs:
             self.compute_kernel_config_hifi2 = _ckc(ttnn.MathFidelity.HiFi2, True)
             self.compute_kernel_config_hifi4 = _ckc(ttnn.MathFidelity.HiFi4, False)
             self.compute_kernel_config_lofi = _ckc(ttnn.MathFidelity.LoFi, True)
-            # tt-metal ModelArgs (f8c634a) builds lofi and hifi2_fp16 WITHOUT fp32 dest
+            # tt-metal ModelArgs (63a26a7) builds lofi and hifi2_fp16 WITHOUT fp32 dest
             # accumulation or approx math ("FP32 acc does not appear to be needed"): BH p100a and WH
             # n150 prefill captures both run FF1/FF3 as LoFi/approx 0/fp32 0/packer 1 and FF2 + the
             # lm_head chunks as HiFi2/approx 0/fp32 0/packer 1. Used by the prefill paths only; decode
@@ -333,8 +333,8 @@ class ModelArgs:
 
     # Per-op PREFILL program configs (single-device, non-galaxy), mirroring the PREFILL branches of
     # tt-metal get_attn_qkv_program_config / get_attn_wo_program_config / get_mlp_ff1_3_prg_config /
-    # get_mlp_ff2_prg_config / get_attn_sdpa_prefill_program_config at tt-metal f8c634a, the version the
-    # BH p100a (261018) and WH n150 (261019) prefill captures ran on; every config these return matches the
+    # get_mlp_ff2_prg_config / get_attn_sdpa_prefill_program_config at tt-metal 63a26a7, the version the
+    # BH p100a (261202) and WH n150 (261203) prefill captures ran on; every config these return matches the
     # program_config both captures record. Required on HW for the same reason as the decode ones: the
     # weights are DRAM width-sharded and ttnn.linear's auto config (MatmulMultiCoreProgramConfig) TT_FATALs on
     # a sharded B. None on Polaris (the shim ignores program_config), so the simulated graph is unchanged.
@@ -384,16 +384,19 @@ class ModelArgs:
         if IS_POLARIS:
             return None
         is_bh, is_p100, grid_w, _ = self._prefill_hw_params()
+        per_core_n = math.ceil(self.qkv_size / self.num_devices / 32 / grid_w)
         return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(  # type: ignore[attr-defined]
             compute_with_storage_grid_size=(8, 10) if is_bh else (8, 8),
             in0_block_w=1,
             out_subblock_h=1,
-            out_subblock_w=1,
-            # tt-metal f8c634a: 1 on P100 ("P100 runs OOM in L1 with a larger per_core_M", issue
-            # #50656), else max(1, ceil(seq_len / 32 / 8)); this branch only runs for seq_len <= 128, so
-            # both are 1. BH p100a capture 261018: grid 8x10, per_core_M=1, per_core_N=28, 28 cores.
+            # tt-metal 63a26a7: get_out_subblock_w(per_core_N, 1) on single-device Wormhole, else 1. WH n150
+            # capture 261203: per_core_N=24 -> out_subblock_w=4; BH p100a 261202: per_core_N=28, out_subblock_w=1.
+            out_subblock_w=_get_out_subblock_w(per_core_n, 1) if not is_bh and self.num_devices == 1 else 1,
+            # tt-metal: 1 on P100 ("P100 runs OOM in L1 with a larger per_core_M", issue #50656), else
+            # max(1, ceil(seq_len / 32 / 8)); this branch only runs for seq_len <= 128, so both are 1.
+            # BH p100a capture 261202: grid 8x10, per_core_M=1, per_core_N=28, 28 cores.
             per_core_M=1 if is_p100 else max(1, math.ceil(seq_len / ttnn.TILE_SIZE / 8)),
-            per_core_N=math.ceil(self.qkv_size / self.num_devices / 32 / grid_w),
+            per_core_N=per_core_n,
             transpose_mcast=False,
             fused_activation=None,
             fuse_batch=seq_len <= self.MAX_QKV_MM_SEQ_LEN,
@@ -401,12 +404,16 @@ class ModelArgs:
 
     def attn_sdpa_prefill_program_config(self, seq_len):
         # No chunked prefill here (chunk_start_idx is None), so q/k chunks are 256 from 2048 tokens, else 64.
-        # Capture: SDPAProgramConfig(8x8, q_chunk 64, k_chunk 64, exp_approx_mode 0) on 64 cores.
+        # tt-metal 63a26a7 runs prefill SDPA on the whole Blackhole grid ("Prefill Q, K and V are interleaved in
+        # DRAM"), 8x8 elsewhere. Captures: SDPAProgramConfig(q_chunk 64, k_chunk 64, exp_approx_mode 0) on
+        # 11x10 = 110 cores (BH p100a 261202) and 8x8 = 64 cores (WH n150 261203).
         if IS_POLARIS:
             return None
         chunk = 256 if seq_len >= 2048 else 64
+        is_bh, _, _, _ = self._prefill_hw_params()
+        grid = self.mesh_device.compute_with_storage_grid_size()
         return ttnn.SDPAProgramConfig(  # type: ignore[attr-defined]
-            compute_with_storage_grid_size=(8, 8),
+            compute_with_storage_grid_size=(grid.x, grid.y) if is_bh else (8, 8),
             exp_approx_mode=False,
             q_chunk_size=chunk,
             k_chunk_size=chunk,

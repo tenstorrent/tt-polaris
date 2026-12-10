@@ -45,7 +45,8 @@ def run_llama3_dualmode(wlname: str, ttnn_device, cfg: dict):
 
     model_name = cfg.get('model_name', 'llama3-8B')
     seq_len = cfg.get('seq_len', 128)
-    assert seq_len % 128 == 0, 'prefill seq_len must be divisible by 128'
+    if seq_len % 128 != 0:
+        raise ValueError(f'prefill seq_len ({seq_len}) must be divisible by 128')
     batch_size = 1  # prefill supports batch_size = 1 only
     num_layers = cfg.get('n_layers', _NUM_LAYERS.get(model_name, 32))
     max_seq_len = cfg.get('max_seq_len', 128 * 1024)
@@ -139,7 +140,7 @@ def run_llama3_dualmode(wlname: str, ttnn_device, cfg: dict):
 if __name__ == '__main__':
     name = sys.argv[1] if len(sys.argv) > 1 else 'llama3-8B'
     dev = ttnn.open_device(device_id=0)
-    # Full prefill step, as instances llama3_8b_dualmode_prefill_bh / _wh (the tt-metal f8c634a captures on
+    # Full prefill step, as instances llama3_8b_dualmode_prefill_bh / _wh (the tt-metal 63a26a7 captures on
     # BH p100a and WH n150 use the same settings). prompt_len 80 = the demo prompt.
     cfg = {'model_name': name, 'n_layers': 1, 'max_seq_len': 1024, 'prompt_len': 80,
            'rope_trace_prefill_seq_lens': [128, 1024]}

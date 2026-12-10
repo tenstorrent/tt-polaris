@@ -153,6 +153,11 @@ The one exception is opt-in and off by default: the batch-1 prefill ref presets
 (`run-llama3ref-prefill-b1-{bh,wh}.sh`) append `--num_layers=$NUM_LAYERS` and
 `--max_generated_tokens=$MAX_GEN` only when those environment variables are set, and then tag the RUNID
 (`…-b1-l<n>-t<n>-…`). On WH, `NUM_LAYERS` 1 to 6 runs without running out of memory.
+The Polaris prefill instances (`llama3_8b_dualmode_prefill_{bh,wh}`) are pinned to 1-layer
+captures at the demo's default token count (tt-metal 63a26a7: BH p100a 261202, WH n150 261203), reproduced
+with `NUM_LAYERS=1` (the reproduction's RUNID carries `-l1`, which those captures predate).
+The prefill demo now lives at `models/ttt_compat/demo/simple_text_demo.py` (renamed from
+`models/tt_transformers` in tt-metal #62523).
 
 > **Why the scripts wrap the `-k` value in nested quotes** (`-k '"performance and batch-32"'`): tracy's
 > report mode re-joins its argv with spaces and re-runs the command under `shell=True`
@@ -162,7 +167,7 @@ The one exception is opt-in and off by default: the batch-1 prefill ref presets
 > "simplify" them away.
 
 The `dual` presets run the migrated TT-Polaris llama3 workload
-(`workloads/ttnn/llama3/test_llama3_{decode,prefill}.py`) through its real-`ttnn` branch on hardware,
+(`workloads/ttnn/llama3_dualmode/test_llama3_{decode,prefill}.py`) through its real-`ttnn` branch on hardware,
 to validate that dual-mode perf tracks the HW reference. The dual workload runs at **batch-1**
 (decode default `bs=1`; prefill only supports `bs=1`), so the `…-b1-…` ref presets
 (`-k "performance and batch-1 and not log-probs"`) exist to give a **batch-matched** reference for
@@ -174,4 +179,4 @@ carries the batch tag (`b32` / `b1`) so captures at different batches don't coll
 | BH p100a | decode  | ✅ unblocked |
 | BH p100a | prefill | ✅ unblocked |
 | WH n150  | decode  | ✅ unblocked |
-| WH n150  | prefill | ⛔ **BLOCKED** for the full-model command — the WH prefill phase fails NoC-trace capture. This is a NoC-trace tooling issue (raised and owned by the user). The full-model WH prefill ref presets (`run-llama3ref-prefill-b32-wh.sh`, and `run-llama3ref-prefill-b1-wh.sh` without `NUM_LAYERS`) refuse to run unless `ALLOW_WH_PREFILL=1`; run them only after the issue is resolved, then remove the guard. `NUM_LAYERS` 1 to 6 runs without running out of memory, so `run-llama3ref-prefill-b1-wh.sh` with `NUM_LAYERS=1`..`6` and `run-llama3dual-prefill-wh.sh` (1 layer) are not blocked. |
+| WH n150  | prefill | ⛔ **BLOCKED** for the full-model command — the WH prefill phase fails NoC-trace capture. This is a NoC-trace tooling issue (raised and owned by the user). The full-model WH prefill ref presets (`run-llama3ref-prefill-b32-wh.sh`, and `run-llama3ref-prefill-b1-wh.sh` without `NUM_LAYERS`) refuse to run unless `ALLOW_WH_PREFILL=1`; run them only after the issue is resolved, then remove the guard. `NUM_LAYERS` 1 to 6 runs without running out of memory, so `run-llama3ref-prefill-b1-wh.sh` with `NUM_LAYERS=1`..`6` and `run-llama3dual-prefill-wh.sh` (1 layer) are not blocked. The WH Polaris prefill instance is pinned to a `NUM_LAYERS=1` capture (261203). |

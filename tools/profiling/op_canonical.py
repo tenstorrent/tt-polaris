@@ -121,6 +121,10 @@ BINARY_OP_ENUM_TO_CANONICAL: Dict[str, str] = {
     "POW": "pow",
     "EXP": "exp",
     "SQRT": "sqrt",
+    # multiply(silu(gate), up) fused into one SFPU op. tt-metal ttnn::multiply routes a single SILU lhs (or rhs)
+    # activation to BinaryOpType::SILU_GLU on Blackhole only (binary.cpp fused_activation_routes, #60582);
+    # it is still one BinaryNg op on the same two operands, which TT-Polaris emits as Mul (llama3 MLP w1 * w3).
+    "SILU_GLU": "mul",
 }
 
 # UnaryOpType::ENUM (uppercase) → canonical layer type.
