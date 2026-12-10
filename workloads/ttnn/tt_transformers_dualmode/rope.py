@@ -65,12 +65,12 @@ def get_rot_transformation_mat(dhead=32, device=None, datatype=None):
 
 
 def prefill_rope_table_len(max_seq_len, trace_prefill_seq_lens=None):
-    """Rows of the traced prefill cos/sin tables (tt-metal f8c634a model._get_trace_rope_table_len).
+    """Rows of the traced prefill cos/sin tables (tt-metal 63a26a7 model._get_trace_rope_table_len).
 
-    From f8c634a tt-metal pads the prefill RoPE tables so every traced prefill length can slice a
+    Since f8c634a tt-metal pads the prefill RoPE tables so every traced prefill length can slice a
     fixed-width window: round_up(max_seq_len + max(lens), lcm(lens)). Llama-3.1-8B traces
     [128, 1024] on N150 and P100 (model_config.get_trace_prefill_supported_seq_lens), so max_seq_len
-    1024 -> 2048 (BH p100a 261018 and WH n150 261019 captures: RotaryEmbeddingLlama cos/sin
+    1024 -> 2048 (BH p100a 261202 and WH n150 261203 captures: RotaryEmbeddingLlama cos/sin
     [1,1,2048,128]). With no lens (a model/device that traces no prefill lengths) the table is max_seq_len.
     """
     if not trace_prefill_seq_lens:

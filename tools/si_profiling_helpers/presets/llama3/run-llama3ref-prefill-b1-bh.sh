@@ -13,12 +13,16 @@ RUNID=llama3-prefill-b1${NUM_LAYERS:+-l$NUM_LAYERS}${MAX_GEN:+-t$MAX_GEN}-${HEAD
 # Optional limits, off by default so the preset runs the full reference command:
 #   NUM_LAYERS=<n>  appends --num_layers=<n>;  MAX_GEN=<n>  appends --max_generated_tokens=<n>.
 # A limited run tags its RUNID (-l<n>, -t<n>).
+# The Polaris prefill instances are pinned to 1-layer captures at the demo's default token count
+# (tt-metal 63a26a7: BH 261202, WH 261203); reproduce one with NUM_LAYERS=1 (its RUNID then carries -l1,
+# which those captures predate). models/tt_transformers was renamed to models/ttt_compat in tt-metal #62523;
+# the old demo path no longer exists.
 LIMITS="${NUM_LAYERS:+ --num_layers=$NUM_LAYERS}${MAX_GEN:+ --max_generated_tokens=$MAX_GEN}"
 # NOTE on quoting: the -k value must reach pytest as ONE token. tracy's report mode re-joins its
 # argv with spaces and re-runs the command under `shell=True` (tt-metal tools/tracy/__main__.py),
 # which would otherwise split the bare words of "performance and batch-1". The nested '"..."'
 # keeps literal quotes on the token so it survives BOTH shlex.split here and tracy's shell re-parse.
-CMD="models/tt_transformers/demo/simple_text_demo.py -k '\"performance and batch-1 and not log-probs\"' --mode prefill${LIMITS}"
+CMD="models/ttt_compat/demo/simple_text_demo.py -k '\"performance and batch-1 and not log-probs\"' --mode prefill${LIMITS}"
 require_ref_cmd "$CMD"
 export PYTEST_TIMEOUT=3600  # long device-perf capture+replay; avoid pytest-timeout abort
 python ../si_profiling_helpers/run-ttnn-profiler.py --command "$CMD" --pytest --output-dir $RUNID --report-name $RUNID --disable-logging --merge-variant trace_replay "$@"

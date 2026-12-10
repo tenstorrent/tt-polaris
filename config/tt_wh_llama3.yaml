@@ -45,27 +45,27 @@ ipblocks:
         size_GB   : 2
         transfer_rate_GTs : 12.0
 
-# llama3 per-workload arch config: n150 points at the llama3-specific LUT (whb0_n150_llama3_lut_v1,
-# built from the WH n150 prefill capture llama3-prefill-b1-f8c634a-wormhole_b0-n150_L-261019: 1 layer, first
-# replay session, captured with tracy --no-op-info-cache so every op records its own shapes).
+# llama3 per-workload arch config: n150 points at the llama3-specific LUT (whb0_n150_llama3_lut_v2,
+# built from the WH n150 prefill capture llama3-prefill-b1-63a26a7-wormhole_b0-n150_L-261203: tt-metal 63a26a7,
+# 1 layer, first replay session, captured with tracy --no-op-info-cache so every op records its own shapes).
 # ResNet/VGG/ViT keep the shared n150 lookup file via config/tt_wh.yaml.
 packages:
     -   name: Wormhole
         instances:
         -   name: n150
-            operator_lookup_file: lfc://hlm-lut/whb0_n150_llama3_lut_v1.yaml
+            operator_lookup_file: lfc://hlm-lut/whb0_n150_llama3_lut_v2.yaml
             # Worker (Tensix) core grid as (columns, rows): 8 x 8 = 64 cores on n150, i.e. what tt-metal's
             # device.compute_with_storage_grid_size() reports. Same value as config/tt_wh.yaml (#561).
-            # All 43 rows of the n150 llama3 dual-mode prefill capture
-            # (llama3dual-prefill-b1-f8c634a-wormhole_b0-n150_L-261020) report AVAILABLE WORKER CORE COUNT = 64,
-            # and no op dispatches on more.
+            # The n150 prefill capture llama3-prefill-b1-63a26a7-wormhole_b0-n150_L-261203 records
+            # compute_grid_size 8x8, all 40 rows report AVAILABLE WORKER CORE COUNT = 64, and no op dispatches
+            # on more.
             #
             # SimConfig.compute_units() returns x * y of this field: it sets analytical compute throughput
             # (peak_ipc / peak_flops) and is the LUT core count (resolve_operator_lookup_core_count). The core
-            # count only evaluates a LUT row's curve, and whb0_n150_llama3_lut_v1.yaml embeds no curve data, so a
-            # LUT hit yields the table's own msecs. Measured at 8x9 and 8x8 for the 1-, 2- and 6-layer prefill
-            # instances: identical op counts, LUT hits and total msecs with the LUT on, and with it off too
-            # (compute cycles rise 12.5% but every op stays DRAM-read-bound).
+            # count only evaluates a LUT row's curve, and whb0_n150_llama3_lut_v2.yaml embeds no curve data, so a
+            # LUT hit yields the table's own msecs. Measured at 8x9 and 8x8 for the prefill instance: identical
+            # op counts, LUT hits and total msecs with the LUT on, and with it off too (every op stays
+            # DRAM-read-bound).
             compute_grid_size: [8, 8]
             ipgroups:
             -   ipname: tensix

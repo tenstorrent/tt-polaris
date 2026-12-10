@@ -96,13 +96,13 @@ class LMHead:
         # Each column chunk is a DRAM-sharded matmul (chunk-N-wide weight) -> DRAM-sharded program
         # config on HW (see model_config.dram_matmul_config). Program config is per-chunk since split
         # sizes may be uneven (last chunk = remainder).
-        # Prefill stages each chunk to L1 interleaved and concats in L1 (tt-metal f8c634a lm_head.py:
+        # Prefill stages each chunk to L1 interleaved and concats in L1 (tt-metal 63a26a7 lm_head.py:
         # to_memory_config(output, get_lm_head_sharded_output_mem_config()) = L1_MEMORY_CONFIG without a
         # prefetcher; captures: ShardedToInterleaved -> L1_INTERLEAVED, Concat in L1). The default (None)
         # is DRAM on HW, where a last-dim concat of DRAM chunks lowers to Transposes + a height Concat.
         # Decode keeps None: its HW path is pinned to its own capture and left unchanged here.
         chunk_memcfg = ttnn.L1_MEMORY_CONFIG if mode == 'prefill' else None
-        # Prefill chunks run tt-metal's hifi2_fp16 (BH p100a 261018 and WH n150 261019 captures: HiFi2/
+        # Prefill chunks run tt-metal's hifi2_fp16 (BH p100a 261202 and WH n150 261203 captures: HiFi2/
         # approx 0/fp32 0/packer 1).
         chunk_ckc = (self.args.compute_kernel_config_hifi2_fp16 if mode == 'prefill'
                      else self.args.compute_kernel_config_hifi2)

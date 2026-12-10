@@ -4,18 +4,17 @@
 """Regression tests for the dual-mode llama3 workloads (workloads/ttnn/llama3_dualmode, built on
 workloads/ttnn/tt_transformers_dualmode).
 
-Prefill is pinned to the tt-metal f8c634a silicon captures (bs=1, seq_len 128, max_seq_len 1024; each
-merged to the first replay session plus its eager tail). BH used --max_generated_tokens=1 (the l1-t1 in its
-name); the WH captures used the demo's default. The token count does not change the merged prefill step:
+Prefill is pinned to the tt-metal 63a26a7 silicon captures of models/ttt_compat/demo/simple_text_demo.py
+(bs=1, 1 layer, seq_len 128, max_seq_len 1024, the demo's default token count; each merged to the first
+replay session plus its eager tail, so the token count does not change the prefill step):
 
-  BH p100a  llama3-prefill-b1-l1-t1-f8c634a-blackhole-p100a-261018      1 layer   44 ops   4.3474 ms
-  WH n150   llama3-prefill-b1-f8c634a-wormhole_b0-n150_L-261019         1 layer   34 ops   6.9425 ms
-  WH n150   llama3-prefill-b1-f8c634a-wormhole_b0-n150_L-261013 (2L)    2 layers  54 ops   9.7727 ms
-  WH n150   llama3-prefill-b1-f8c634a-wormhole_b0-n150_L-261013 (6L)    6 layers 134 ops  21.4748 ms
+  BH p100a  llama3-prefill-b1-63a26a7-blackhole-p100a-261202        1 layer   50 ops   4.0399 ms
+  WH n150   llama3-prefill-b1-63a26a7-wormhole_b0-n150_L-261203     1 layer   40 ops   6.3036 ms
 
-Each capture has its own instance (llama3_8b_dualmode_prefill_bh, _wh, _wh_2L, _wh_6L), all with the same
-f8c634a settings: the 21-op traced forward (rope tables padded to 2048 rows), then the eager tail -- runtime-bound slice, norm, lm_head split by the backend (BH 8 x 16032, WH 3 x 42752), Copy
-and the greedy force-argmax sampler (Untilize -> ArgMax).
+Each capture has its own instance (llama3_8b_dualmode_prefill_bh, _wh) with the same settings: the 25-op
+traced forward (rope tables padded to 2048 rows; every RMSNorm block-sharded, so InterleavedToSharded ->
+LayerNorm -> ShardedToInterleaved), then the eager tail -- runtime-bound slice, norm, lm_head split by the
+backend (BH 8 x 16032, WH 3 x 42752), Copy and the greedy force-argmax sampler (Untilize -> ArgMax).
 
 Decode is pinned to its current front-end op counts, so a change in the shared
 tt_transformers_dualmode components that alters the decode graph fails here instead of silently.
@@ -30,22 +29,24 @@ from workloads.ttnn.llama3_dualmode.test_llama3_prefill import run_llama3_dualmo
 
 
 # Instances llama3_8b_dualmode_prefill_bh / _wh: Llama-3.1-8B's traced prefill lengths on N150 and P100.
-F8C634A = {'rope_trace_prefill_seq_lens': [128, 1024]}
-# The traced forward alone (lm_head: false): the runner config for the 21-op forward graph.
-PREFILL_CFG = {'bs': 1, 'model_name': 'llama3-8B', 'n_layers': 1, 'max_seq_len': 1024,
-               'lm_head': False, **F8C634A}
+TRACE_LENS = {'rope_trace_prefill_seq_lens': [128, 1024]}
+# The traced forward alone (lm_head: false): the runner config for the 25-op forward graph.
+PREFILL_CFG = {'bs': 1, 'model_name': 'llama3-8B', 'n_layers': 1,
+               'max_seq_len': 1024, 'lm_head': False, **TRACE_LENS}
 STEP_CFG = dict(PREFILL_CFG, lm_head=True, prompt_len=80)
 
-# Capture op order, as Polaris optypes.
+# Capture op order, as Polaris optypes. A short prefill norm is block-sharded (tt-metal models/common/rmsnorm.py
+# _short_prefill_block_config): InterleavedToSharded -> LayerNorm -> ShardedToInterleaved.
+NORM_OPS = ['InterleavedToSharded', 'LayerNormalization', 'ShardedToInterleaved']
 PREFILL_OPS = [
-    'Embedding', 'LayerNormalization', 'MatMul', 'CreateQKVHeads',
+    'Embedding', *NORM_OPS, 'MatMul', 'CreateQKVHeads',
     'RotaryEmbeddingLlama', 'RotaryEmbeddingLlama', 'Typecast', 'Typecast',
     'PagedFillCache', 'PagedFillCache', 'Typecast', 'ScaledDotProductAttention',
-    'ConcatHeads', 'MatMul', 'Add', 'LayerNormalization',
+    'ConcatHeads', 'MatMul', 'Add', *NORM_OPS,
     'MatMul', 'MatMul', 'Mul', 'MatMul', 'Add',
 ]
 TAIL_OPS = [  # front-end graph, before the backend splits the lm_head MatMul per arch
-    'Slice', 'LayerNormalization', 'InterleavedToSharded', 'MatMul', 'Copy', 'Untilize', 'ArgMax',
+    'Slice', *NORM_OPS, 'InterleavedToSharded', 'MatMul', 'Copy', 'Untilize', 'ArgMax',
 ]
 
 
@@ -78,7 +79,18 @@ def test_prefill_graph_matches_capture():
     matmuls = [o for o in ops if o.optype == 'MatMul']
     assert [m.attrs.get('math_fidelity') for m in matmuls] == ['HiFi2', 'HiFi2', 'LoFi', 'LoFi', 'HiFi2']
 
-    # Rope reads the whole padded cos/sin tables, not seq_len-sized slices: f8c634a pads them for the
+    # Every norm runs block-sharded in L1 and returns to DRAM interleaved (captures: LayerNorm in0/out
+    # L1_BLOCK_SHARDED, 32 cores for the 128-row norms).
+    for i, op in enumerate(ops):
+        if op.optype == 'LayerNormalization':
+            i2s, s2i = ops[i - 1], ops[i + 1]
+            assert inp(op, 0)._memory_config.memory_layout.name == 'BLOCK_SHARDED'
+            assert out(op)._memory_config.memory_layout.name == 'BLOCK_SHARDED'
+            assert out(i2s)._memory_config.memory_layout.name == 'BLOCK_SHARDED'
+            assert out(s2i)._memory_config.buffer_type.name == 'DRAM' and not out(s2i)._memory_config.is_sharded()
+            assert out(op)._memory_config.shard_spec.shape == (32, 512)
+
+    # Rope reads the whole padded cos/sin tables, not seq_len-sized slices: tt-metal pads them for the
     # traced prefill lengths, [128, 1024] -> 2048 rows (both captures: [1,1,2048,128]).
     for rope in (o for o in ops if o.optype == 'RotaryEmbeddingLlama'):
         assert list(inp(rope, 1).shape) == [1, 1, 2048, 128]
@@ -113,29 +125,32 @@ def test_prefill_step_graph():
     assert list(tensors[tail_slice.outList[0]].shape) == [1, 1, 32, 4096]
     assert all(_ttnn_dtype(tensors[t]) == DataType.INT32 for t in tail_slice.inList[1:])
     # lm_head: width-sharded L1 bf16 input (the DRAM-sharded matmul), bf8 vocab-wide output.
-    lm_head = tail[3]
+    # The final norm runs on 8 cores (1 x 8 block grid): one tile row.
+    assert tensors[tail[2].outList[0]]._memory_config.shard_spec.shape == (32, 512)
+    lm_head = tail[5]
     lm_in = tensors[lm_head.inList[0]]
     assert lm_in._memory_config.is_sharded() and _ttnn_dtype(lm_in) == DataType.BFLOAT16
     assert list(tensors[lm_head.outList[0]].shape) == [1, 1, 32, 128256]
     assert _ttnn_dtype(tensors[lm_head.outList[0]]) == DataType.BFLOAT8_B
     # Copy moves the logits to DRAM (capture: Untilize in0 DRAM bf8).
-    copy_out = tensors[tail[4].outList[0]]
+    copy_out = tensors[tail[6].outList[0]]
     assert copy_out._memory_config.buffer_type.name == 'DRAM' and _ttnn_dtype(copy_out) == DataType.BFLOAT8_B
     # Untilize turns the bf8 logits into bf16 (row-major cannot hold bf8), which ArgMax reads.
-    untilize, argmax = tail[5], tail[6]
+    untilize, argmax = tail[7], tail[8]
     assert _ttnn_dtype(tensors[untilize.outList[0]]) == DataType.BFLOAT16
     assert list(tensors[argmax.outList[0]].shape) == [1, 1, 32]
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('override,match', [
+@pytest.mark.parametrize('overrides,match', [
     ({'prompt_len': 0}, 'prompt_len'),
     ({'prompt_len': 129}, 'prompt_len'),
+    ({'seq_len': 100}, 'divisible by 128'),
     ({'lm_head': False, 'sampling': True}, 'sampling needs the lm_head'),
-], ids=['prompt_len_0', 'prompt_len_gt_seq_len', 'sampling_without_lm_head'])
-def test_prefill_rejects_bad_config(override, match):
+], ids=['prompt_len_0', 'prompt_len_gt_seq_len', 'seq_len_not_128_multiple', 'sampling_without_lm_head'])
+def test_prefill_rejects_bad_config(overrides, match):
     with pytest.raises(ValueError, match=match):
-        _build(run_llama3_dualmode, dict(STEP_CFG, **override))
+        _build(run_llama3_dualmode, dict(STEP_CFG, **overrides))
 
 
 @pytest.mark.unit

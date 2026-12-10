@@ -127,10 +127,11 @@ class Transformer:
         """Prefill tail: last-token tile -> final norm -> lm_head -> DRAM logits.
 
         tt-metal model.process_logits_after_prefill_trace + _apply_norm_and_lm_head. The profiler
-        records these eagerly after each trace replay (f8c634a captures: Slice, LayerNorm,
-        InterleavedToSharded, N x (Matmul + ShardedToInterleaved), Concat, Copy; N = 8 on BH, 3 on WH):
+        records these eagerly after each trace replay (63a26a7 captures: Slice, InterleavedToSharded,
+        LayerNorm, ShardedToInterleaved, InterleavedToSharded, N x (Matmul + ShardedToInterleaved), Concat,
+        Copy; N = 8 on BH, 3 on WH):
           - slice the 32-row tile holding the last token ((idx // 32) * 32);
-          - final RMSNorm in prefill mode on [1,1,32,dim];
+          - final RMSNorm in prefill mode on [1,1,32,dim], block-sharded on 1 x 8 cores (RMSNorm);
           - width-shard it for the DRAM-sharded lm_head (get_lm_head_input_mem_config(PREFILL):
             [32, dim // 64] shards on the 8x8 lm_head grid);
           - lm_head (Polaris: one GEMM that the backend splits 8 ways; HW: the 8 chunks directly);
@@ -149,9 +150,9 @@ class Transformer:
     def _slice_last_token_tile(self, x, last_token_idx):
         """Rows [(idx // 32) * 32, +32) of the prefill output: the tile holding the last token.
 
-        The bounds are int32 device tensors (tt-metal f8c634a process_logits_after_prefill_trace:
+        The bounds are int32 device tensors (tt-metal 63a26a7 process_logits_after_prefill_trace:
         ttnn.slice(starts=, ends=, slice_dim=2, num_devices=seq_len // 32), so one program serves every
-        prompt offset); the HW op then takes them as inputs 1-2 (BH p100a 261018 and WH n150 261019
+        prompt offset); the HW op then takes them as inputs 1-2 (BH p100a 261202 and WH n150 261203
         captures: Slice arity 3, inputs 1-2 [1,1,1,4] INT32 ROW_MAJOR DRAM).
         """
         start = (last_token_idx // 32) * 32
