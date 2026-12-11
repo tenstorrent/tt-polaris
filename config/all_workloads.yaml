@@ -215,8 +215,10 @@ workloads:
     basedir: workloads/ttnn/llama3_dualmode
     module : run_llama3_dualmode_decode@test_llama3_decode.py
     instances:
-      llama3_8b_dualmode_decode: { bs: 32, model_name: llama3-8B }
-      llama3_8b_dualmode_decode_1L: { bs: 32, model_name: llama3-8B, n_layers: 1 }  # 1-layer variant for HW-refrun layer matching
+      # bs=32 runs as tt-metal's batch-32 demo: max_seq_len 1024, the 1024 cache blocks split 32 per user.
+      llama3_8b_dualmode_decode: { bs: 32, model_name: llama3-8B, max_seq_len: 1024 }
+      # 1-layer variant for HW-refrun layer matching
+      llama3_8b_dualmode_decode_1L: { bs: 32, model_name: llama3-8B, n_layers: 1, max_seq_len: 1024 }
       # bs=1 / max_seq_len=1024 MATCH the HW reference (simple_text_demo -k "performance and
       # batch-1", seq_len=1024; batch-32 decode OOMs on p100a, so batch-1 is the available capture).
       # Decode tile-pads batch to 32 (act_users) so matmul shapes equal bs=32; the paged KV index

@@ -113,6 +113,11 @@ class Device:
         # not per device, so the declaration belongs with the workload.
         self.capture_sku          : Optional[str] = kwargs.get('capture_sku')
 
+        # Decode position of the paged KV cache, declared by a decode workload (llama3 dual-mode decode sets
+        # max_seq_len - 1). Decode SDPA reads K/V for positions 0..kv_cache_pos; None keeps whole-cache
+        # accounting (ttsim/ops/desc/ttsim_layout.py, _kv_sdpa_decode_perf).
+        self.kv_cache_pos         : Optional[int] = kwargs.get('kv_cache_pos')
+
         # The opt-in shim gates are deliberately NOT set here.  They are defined
         # in ttsim/utils/shim_gates.py -- that module is the list, so this
         # comment does not carry a count or a copy of the names that would go
