@@ -129,7 +129,10 @@ class TransformerBlock:
         # d9d52dfe7b6), and adds the MLP output directly (line 299, no pre-reshard). We previously
         # did the mirror (resharded ff_out, not attn_out) — same 3 reshards/block but phase-shifted
         # vs the capture, netting 1 fewer 32x4096 reshard at the final-norm boundary. Match tt-metal.
-        if decode:
+        # Blackhole only -- see the arch table on ModelArgs.decode_reshard_*. The WH n150 capture
+        # (261005) adds attn_out straight into the residual with no reshard, and instead reshards
+        # ff_out before residual #2 (below).
+        if decode and self.args.decode_reshard_attn_out:
             attn_out = ttnn.reshard(attn_out, wcfg)     # attn out -> residual spec (capture Reshard row 21)
         # Prefill: tt-metal skip_mem_cfg is DRAM; residual #2 passes activation_dtype or bf16, and residual #1
         # passes dtype=None, i.e. input_a's dtype, which is also activation_dtype or bf16 (model.forward
@@ -148,7 +151,13 @@ class TransformerBlock:
 
         ff_in = self.ff_norm(h, mode)
         ff_out = self.feed_forward.forward(ff_in, mode)
+        # Wormhole only: n150 reshards the MLP output BEFORE residual #2 (capture: Matmul(down-proj)
+        # -> Reshard -> add -> LayerNorm), where BH adds it directly and reshards the block output
+        # after. Same count either way; the phase is what the capture pins down.
+        if decode and self.args.decode_reshard_ff_out:
+            ff_out = ttnn.reshard(ff_out, wcfg)          # ff out -> residual spec, before res#2
         out = ttnn.add(h, ff_out, **res_kw)   # residual #2 (MLP out added directly, per tt-metal)
-        if decode:
+        # Blackhole only -- the WH n150 capture runs LayerNorm straight off residual #2.
+        if decode and self.args.decode_reshard_block_out:
             out = ttnn.reshard(out, wcfg)                # block out -> next-norm spec (capture Reshard row 51)
         return out

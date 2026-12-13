@@ -228,6 +228,10 @@ workloads:
       # bs=1 FULL-layer variant — for the full-model projection-vs-refrun comparison against the
       # batch-1 32-layer 260703 capture (seq_len=1024).
       llama3_8b_dualmode_decode_b1: { bs: 1, model_name: llama3-8B, max_seq_len: 1024 }
+      # WH n150 counterpart of the above, for the batch-1 32-layer n150 261005 capture. Differs only in
+      # the decode reshard placement (3 per block vs BH's 5) -- see ModelArgs.decode_reshard_layout.
+      # A separate instance because polaris caches one front-end graph per instance, not per device.
+      llama3_8b_dualmode_decode_b1_wh: { bs: 1, model_name: llama3-8B, max_seq_len: 1024, decode_reshard_layout: wh }
 
   - api: TTNN
     name: mistral_decode

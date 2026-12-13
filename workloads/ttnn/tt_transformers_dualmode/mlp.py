@@ -129,7 +129,10 @@ class MLP:
         # sharded->sharded to_memory_config lowers to a single ReshardDeviceOperation (matching the
         # capture), but the TT-Polaris shim's to_memory_config emits STI+ITS (two ops) for that transition,
         # whereas ttnn.reshard emits the single Reshard on both paths. Decode-only (prefill mem cfg is None).
-        if mode == 'decode':
+        # Blackhole only: the WH n150 decode capture (261005) records no 32x14336 Reshard anywhere,
+        # so emitting one here put 32 polaris-only rows on n150 -- all of them LUT misses, since the
+        # capture has no such row to build an entry from. See ModelArgs.decode_reshard_w2_in.
+        if mode == 'decode' and self.args.decode_reshard_w2_in:
             w2_in = ttnn.reshard(w2_in, self.args.mlp_binary_mult_mem_config())
 
         # FF2 (down) matmul runs at HiFi2 (default LI_FF2 fidelity in the preset).

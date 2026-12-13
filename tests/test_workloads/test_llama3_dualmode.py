@@ -162,13 +162,18 @@ def test_prefill_rejects_long_seq_len():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('n_layers,expected_ops', [(1, 51), (None, 733)], ids=['1layer', 'all_layers'])
-def test_decode_graph_op_count(n_layers, expected_ops):
-    # Front-end graph counts. The opstats show 16 more (67 / 749): the backend splits lm_head into
-    # 8 column-tile matmuls + 8 ShardedToInterleaved + Concat (device._split_column_ops, #477).
+@pytest.mark.parametrize('layout,n_layers,expected_ops', [
+    (None, 1, 51), (None, None, 733),   # default = BH placement
+    ('wh', 1, 49), ('wh', None, 669),   # WH n150: 2 fewer reshards per decode block
+], ids=['bh_1layer', 'bh_all_layers', 'wh_1layer', 'wh_all_layers'])
+def test_decode_graph_op_count(layout, n_layers, expected_ops):
+    # Front-end graph counts. The opstats show 16 more (BH 67 / 749, WH 65 / 685): the backend splits
+    # lm_head into 8 column-tile matmuls + 8 ShardedToInterleaved + Concat (device._split_column_ops, #477).
     cfg = {'bs': 1, 'model_name': 'llama3-8B', 'max_seq_len': 1024}
     if n_layers is not None:
         cfg['n_layers'] = n_layers
+    if layout is not None:
+        cfg['decode_reshard_layout'] = layout
     ops, _ = _build(run_llama3_dualmode_decode, cfg)
     assert len(ops) == expected_ops
 
@@ -228,3 +233,16 @@ def test_decode_rejects_blocks_not_divisible_by_batch():
     with pytest.raises(ValueError, match='must divide by the batch'):
         _build(run_llama3_dualmode_decode, {'bs': 3, 'model_name': 'llama3-8B', 'max_seq_len': 256,
                                             'n_layers': 1})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('layout,expected_reshards', [(None, 161), ('wh', 97)], ids=['bh', 'wh'])
+def test_decode_reshard_count_matches_capture(layout, expected_reshards):
+    # Reshard rows in the 32-layer batch-1 captures: BH p100a 260703 = 161 (5 per block + 1 before the
+    # final norm), WH n150 261005 = 97 (3 per block + 1). The default must stay the BH placement:
+    # polaris.py opens the device with no arch, so the BH run cannot rely on get_arch_name().
+    cfg = {'bs': 1, 'model_name': 'llama3-8B', 'max_seq_len': 1024}
+    if layout is not None:
+        cfg['decode_reshard_layout'] = layout
+    ops, _ = _build(run_llama3_dualmode_decode, cfg)
+    assert sum(1 for o in ops if o.optype == 'Reshard') == expected_reshards
