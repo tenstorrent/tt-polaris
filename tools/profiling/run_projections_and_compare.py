@@ -161,6 +161,24 @@ COMBOS: list[Combo] = [
         bs_runtime=1,
         refrun_rel='llama3/bh/p100a/merged_ops_decode_260703.csv',
     ),
+    # llama3 dual-mode decode (WH n150). bs=1 / seq_len=1024 like the BH cell, but its own instance
+    # (`_wh`): n150 places decode reshards differently (ModelArgs.decode_reshard_layout). Reference is
+    # the 261005 batch-1 32-layer n150 capture (tt-metal ca9db1a), 663 rows. Two known gaps remain:
+    #   * sampling tail -- the capture is greedy (untilize -> argmax); the workload calls
+    #     sample_decode (top-k -> sampling) unconditionally in test_llama3_decode.py.
+    #   * LUT -- config/tt_wh_llama3.yaml points n150 at whb0_n150_llama3_lut_v2.yaml, which its own
+    #     comment records as built from the n150 *prefill* capture, so decode rows have no entries to
+    #     hit until a decode-inclusive LUT is uploaded.
+    Combo(
+        label='llama3_decode_wh_n150',
+        archfile='config/tt_wh_llama3.yaml',
+        filterarch='n150',
+        filterwli='llama3_8b_dualmode_decode_b1_wh',
+        workload_yaml_name='llama3_dualmode_decode',
+        instance_name='llama3_8b_dualmode_decode_b1_wh',
+        bs_runtime=1,
+        refrun_rel='llama3/wh/n150/merged_ops_llama3-decode-b1-ca9db1a-wormhole_b0-n150_L-261005.csv',
+    ),
 ]
 
 

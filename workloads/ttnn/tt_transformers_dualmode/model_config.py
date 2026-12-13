@@ -163,7 +163,7 @@ _LLAMA3_CONFIGS = {
 
 class ModelArgs:
     def __init__(self, mesh_device, model_name='llama3-8B', max_batch_size=1, max_seq_len=256,
-                 instruct=False, dummy_weights=True):
+                 instruct=False, dummy_weights=True, decode_reshard_layout='bh'):
         self.mesh_device = mesh_device
 
         name_lower = model_name.lower()
@@ -196,6 +196,38 @@ class ModelArgs:
         self.tile_padded_batch_rows = 32 * math.ceil(max_batch_size / 32)
         self.num_reduce_scatter_links = 1
         self.arch_name = ttnn.get_arch_name()
+        # Decode reshard placement differs between the WH and BH silicon captures. Each flag below
+        # is one fact read off a capture, not a tuning knob:
+        #
+        #   per decode block        BH p100a (260703)   WH n150 (261005)
+        #   reshard attn_out        yes (before res#1)  no
+        #   reshard h               yes (before ff_norm) yes
+        #   reshard ff_out          no                  yes (before res#2)
+        #   reshard block out       yes (after res#2)   no
+        #   reshard w2_in (14336)   yes (before FF2)    no
+        #   -> Reshard rows/block   5                   3
+        #
+        # Totals those produce, both confirmed against the captures: BH 161 = 97 x 32x4096 +
+        # 32 x 32x14336 + 32 x 32[8]x128; WH n150 97 = 65 x 32x4096 + 32 x 32[8]x128, with NO
+        # 14336 row at all. Running the BH placement on n150 emitted 161 against hardware's 97 --
+        # and 32 of those extras resolved cleanly onto the legitimate 32x4096 LUT entry, so they
+        # were charged measured time for work the device never ran rather than showing up as misses.
+        # Decode-only: every consumer is already behind `mode == 'decode'`, and prefill is unchanged.
+        #
+        # Selected by the workload INSTANCE (cfg `decode_reshard_layout`), not by
+        # ttnn.get_arch_name(): polaris.py opens the device with no arch, so it reports the
+        # WORMHOLE_B0 default on the BH p100a run as well -- keying on it gave BH the n150 placement.
+        # An instance is also the only granularity that can differ here, since polaris caches one
+        # front-end graph per (workload, instance, batch), not per device. Default 'bh' keeps every
+        # existing instance exactly as before.
+        if decode_reshard_layout not in ('bh', 'wh'):
+            raise ValueError(f"decode_reshard_layout must be 'bh' or 'wh', got {decode_reshard_layout!r}")
+        self.decode_reshard_layout = decode_reshard_layout
+        _wh = decode_reshard_layout == 'wh'
+        self.decode_reshard_attn_out = not _wh   # decoder.py: attn_out -> residual spec, before res#1
+        self.decode_reshard_ff_out = _wh         # decoder.py: ff_out  -> residual spec, before res#2
+        self.decode_reshard_block_out = not _wh  # decoder.py: block out -> next-norm spec, after res#2
+        self.decode_reshard_w2_in = not _wh      # mlp.py: SiLU-mul out -> FF2 grid, before down-proj
         # compute_kernel_config: on TT-Polaris a bare MathFidelity (the shim ops read it for the LUT
         # math_fidelity key); on real ttnn a WormholeComputeKernelConfig (ttnn.linear/rms_norm reject
         # a bare MathFidelity). Mirrors tt-metal ModelArgs (WormholeComputeKernelConfig, hifi2

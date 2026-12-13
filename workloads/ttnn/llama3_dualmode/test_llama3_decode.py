@@ -55,6 +55,9 @@ def run_llama3_dualmode_decode(wlname: str, ttnn_device, cfg: dict):
     args = ModelArgs(
         ttnn_device, model_name=model_name, instruct=False,
         max_batch_size=batch, max_seq_len=cfg.get('max_seq_len', 4096), dummy_weights=True,
+        # 'bh' (default) or 'wh': which silicon capture's decode reshard placement to build. See
+        # ModelArgs.decode_reshard_layout; set per instance in config/all_workloads.yaml.
+        decode_reshard_layout=cfg.get('decode_reshard_layout', 'bh'),
     )
     args.n_layers = num_layers
 
