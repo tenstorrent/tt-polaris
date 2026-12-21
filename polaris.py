@@ -19,7 +19,7 @@ from ttsim.front.ttnn import open_device, close_device
 from ttsim.utils.common import get_ttsim_functional_instance, get_ttnn_functional_instance, print_csv, str_to_bool, setup_logger
 from ttsim.utils.types import validate_datatype, get_valid_sim_dtypes
 import ttsim.config.runcfgmodel as runcfgmodel
-from ttsim.back.device import Device
+from ttsim.back.device import Device, graph_fusion_disabled
 from ttsim.stats import HLMStats, OutputFormat, save_data
 
 """ TT-Polaris top-level executable. """
@@ -305,6 +305,8 @@ def setup_cmdline_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help=(
             'Skip graph op fusion (wlmap op_fusion_spec ignored). '
+            'TTNN workloads always skip it: the TTNN shim already emits one op per device '
+            'kernel, so this flag only changes ONNX and TTSIM workloads. '
             'Note: when a LUT is loaded, fusion is NOT needed to preserve LUT accuracy — '
             'any fused op that gets a LUT hit already has its fused_in_optimization flag '
             'cleared automatically, keeping real hardware timing while unfused ops still '
@@ -488,7 +490,8 @@ def execute_wl_on_dev(_wl, _dl, _wspec, _dspec, wlmapspec, _WLG,
                 dev_obj,
                 operator_lookup_hybrid_curve=use_hybrid_lut_curve,
             )
-            cur_device.execute_graph(wlgraph, wlmapspec, disable_fusion=disable_fusion)
+            cur_device.execute_graph(wlgraph, wlmapspec,
+                                     disable_fusion=graph_fusion_disabled(wlgroup, disable_fusion))
 
             hlm_stats = HLMStats(cur_device, wlgraph, wlinfo, stats_info)
             summary_dict = hlm_stats.dump_stats(devfreq)

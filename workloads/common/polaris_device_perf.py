@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from loguru import logger
 
-from ttsim.back.device import Device as BackendDevice
+from ttsim.back.device import Device as BackendDevice, graph_fusion_disabled
 from ttsim.config import get_arspec_from_yaml, get_wlmapspec_from_yaml
 from ttsim.config.wl2archmap import WL2ArchMap, WL2ArchTypeSpec
 
@@ -67,7 +67,8 @@ def run_device_perf_polaris(
         wlmap = WL2ArchMap.from_yaml(wlmapspec)
     else:
         wlmap = get_wlmapspec_from_yaml(wlmapspec)
-    be_device.execute_graph(wlgraph, wlmap)
+    # The graph comes from the TTNN front end, so no graph op fusion (UNFUSED_WLGROUPS).
+    be_device.execute_graph(wlgraph, wlmap, disable_fusion=graph_fusion_disabled('TTNN'))
 
     summary = be_device.get_exec_stats(wlgraph, batch_size)
 

@@ -63,10 +63,13 @@ python polaris.py [options] --archspec <arch_config> --wlspec <workload_spec> --
 - `--instr_profile`: Enable instruction profiling
 - `--enable_cprofile`: Enable Python cProfile for performance analysis
 - `--disable-fusion`: Skip graph op fusion (`op_fusion_spec` in the workload mapping is ignored).
+  TTNN workloads always skip fusion: the TTNN shim already emits one op per device kernel, so
+  this flag only changes ONNX and TTSIM workloads.
   Note: when a LUT file is loaded, disabling fusion is **not** needed to preserve LUT accuracy.
   TT-Polaris automatically clears the `fused_in_optimization` flag on any fused op that receives a
-  LUT hit, so it keeps its real hardware timing. Ops without LUT entries continue to benefit from
-  analytical fusion. Use `--disable-fusion` only to debug fusion behaviour itself.
+  LUT hit, so it keeps its real hardware timing. For ONNX and TTSIM, ops without LUT entries
+  continue to benefit from analytical fusion. Use `--disable-fusion` only to debug fusion behaviour
+  itself.
 - `--ignore-lut`: Do not load the operator perf LUT named in the arch config (`operator_lookup_file`);
   every op uses the analytical model. Useful for evaluating changes to the analytical model, since LUT
   hits otherwise replace the analytical time with the hardware-measured one. `--operator-lookup-hybrid-curve`
