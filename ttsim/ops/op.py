@@ -48,6 +48,7 @@ class SimOp:
         self.fused_with_op           = None
         self.uses_compute_pipe       = None
         self.compute_cycles          = None
+        self.exec_instrs             = None   # instructions charged on the device (see Device.execute_op)
         self.mem_rd_cycles           = None
         self.mem_wr_cycles           = None
         self.fused_op_cycles         = None

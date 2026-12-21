@@ -294,6 +294,10 @@ class HLMStats:
 
             # Extract tensor shape information
             tensor_info = self._extract_tensor_info(op)
+            # Instructions the device charged (e.g. TopK's SFPU sort on WH/BH), else the descriptor's.
+            charged_instrs = getattr(op, 'exec_instrs', None)
+            if not isinstance(charged_instrs, dict):
+                charged_instrs = op.perf_stats['instrs']
 
             val = {
                     'archname'         : self.archname,
@@ -327,11 +331,11 @@ class HLMStats:
                     'outElems'         : op.perf_stats['outElems'],
                     'inBytes'          : op.perf_stats['inBytes'],
                     'outBytes'         : op.perf_stats['outBytes'],
-                    'instrs'           : op.perf_stats['instrs'],
+                    'instrs'           : charged_instrs,
                     'inParamCount'     : op.perf_stats['inParamCount'],
                     'inActCount'       : op.perf_stats['inActCount'],
                     'outActCount'      : op.perf_stats['outActCount'],
-                    'instr_count'      : sum([v for k,v in op.perf_stats['instrs'].items()]),
+                    'instr_count'      : sum(charged_instrs.values()),
                     'compute_cycles'   : op.compute_cycles,
                     'mem_rd_cycles'    : op.mem_rd_cycles,
                     'mem_wr_cycles'    : op.mem_wr_cycles,

@@ -757,6 +757,7 @@ def topk_pp(args_list, kwargs_dict):
     axis = kwargs_dict.get("dim", -1)
     largest = kwargs_dict.get("largest", True)
     sorted = kwargs_dict.get("sorted", True)
+    stable = bool(kwargs_dict.get("stable", False))
 
     # k may arrive as: a positional K-tensor (ONNX-style ttnn.topk(x, k_tensor)),
     # a positional int (ttnn.topk(x, 32)), or a k= int kwarg (real ttnn
@@ -789,6 +790,7 @@ def topk_pp(args_list, kwargs_dict):
         "axis": axis,
         "largest": 1 if largest else 0,
         "sorted": 1 if sorted else 0,
+        "stable": 1 if stable else 0,
     }
     return inputs, new_kwargs
 
