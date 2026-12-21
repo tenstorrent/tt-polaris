@@ -15,6 +15,9 @@ from typing import Any
 
 from loguru import logger
 
+import numpy as np
+
+from ttsim.ops.desc.helpers import multidirectional_broadcast_shape_inference
 from ttsim.ops.desc.registry import register_ops
 from ttsim.ops.tensor import SimTensor, require_shape_list
 
@@ -966,6 +969,156 @@ def _kv_sdpa_decode_perf(iTList: Sequence[SimTensor], oTList: Sequence[SimTensor
     }
 
 
+def _kv_update_single_perf(iTList: Sequence[SimTensor], op: Any) -> dict[str, Any]:
+    """PagedUpdateCache: read-modify-write the cache tiles holding the new token, per user and head, for ONE cache
+    (the single-cache form of _kv_update_perf).
+
+    CONTRACT: inElems / outElems / inBytes / outBytes are the touched region (the traffic); the activation counts
+    (inActCount / outActCount, set by update_tensor_counts) stay on the logical tensors (the footprint)."""
+    elem_size = op.attrs.get('element_size', 2)
+    cache, inp = iTList[0], iTList[1]
+    c_shape = require_shape_list(cache.shape, "PagedUpdateCache: cache shape must be known")
+    in_shape = require_shape_list(inp.shape, "PagedUpdateCache: input shape must be known")
+    index = _kv_index_inputs(op, iTList[2:], ('update_idxs', 'page_table'))
+    if 'update_idxs' in index:
+        users = _nelems(require_shape_list(index['update_idxs'].shape, "update_idxs shape must be known"))
+    elif 'page_table' in index:
+        users = _kv_dim(index['page_table'], 0, 'page_table')
+    else:
+        users = int(in_shape[-3])
+    elems, nbytes = _kv_region_traffic(cache, [users, c_shape[1], 1, c_shape[-1]], elem_size)
+    side_elems, side_bytes = _tensor_traffic(iTList[1:], elem_size)
+    return {
+        'inElems': elems + side_elems,
+        'outElems': elems,
+        'inBytes': nbytes + side_bytes,
+        'outBytes': nbytes,
+        'instrs': {'mov': elems},
+    }
+
+
+def _kv_sdpa_chunked_perf(iTList: Sequence[SimTensor], oTList: Sequence[SimTensor], op: Any) -> dict[str, Any]:
+    """Chunked prefill SDPA over a paged cache: each query chunk reads K and V for positions 0 .. chunk_start + q_len
+    (the causal prefix), not the whole cache; QK^T + PV MACs and softmax exp over that prefix. Causal skipping of the
+    masked half inside the prefix is not modelled.
+
+    CONTRACT: inElems / outElems / inBytes / outBytes are the touched region (the traffic)."""
+    elem_size = op.attrs.get('element_size', 2)
+    q, k_cache, v_cache = iTList[0], iTList[1], iTList[2]
+    q_shape = require_shape_list(q.shape, "ScaledDotProductAttention: q shape must be known")
+    kc_shape = require_shape_list(k_cache.shape, "ScaledDotProductAttention: k_cache shape must be known")
+    vc_shape = require_shape_list(v_cache.shape, "ScaledDotProductAttention: v_cache shape must be known")
+    users, q_heads, q_len = int(q_shape[0]), int(q_shape[1]), int(q_shape[-2])
+    positions = int(op.attrs.get('chunk_start_idx', 0)) + q_len
+    head_dim, v_head_dim = int(kc_shape[-1]), int(vc_shape[-1])
+    k_elems, k_bytes = _kv_region_traffic(k_cache, [users, kc_shape[1], positions, head_dim], elem_size)
+    v_elems, v_bytes = _kv_region_traffic(v_cache, [users, vc_shape[1], positions, v_head_dim], elem_size)
+    side_elems, side_bytes = _tensor_traffic([q, *iTList[3:]], elem_size)
+    out_elems, out_bytes = _tensor_traffic(oTList, elem_size)
+    return {
+        'inElems': k_elems + v_elems + side_elems,
+        'outElems': out_elems,
+        'inBytes': k_bytes + v_bytes + side_bytes,
+        'outBytes': out_bytes,
+        'instrs': {'mac': users * q_heads * q_len * positions * (head_dim + v_head_dim),
+                   'exp': users * q_heads * q_len * positions},
+    }
+
+
+def paged_update_cache_sinf(iTList, oTList, op, **kwargs):
+    """Shape inference for PagedUpdateCache (decode): output = in0 (cache) shape; updated in place.
+
+    Inputs: cache, input, then update_idxs_tensor and page_table when the builder records them."""
+    assert 2 <= len(iTList) <= 4 and len(oTList) == 1
+    cache = iTList[0]
+    oTList[0].shape = list(require_shape_list(cache.shape, "PagedUpdateCache: cache shape must be known"))
+    oTList[0].dtype = cache.dtype
+    op.perf_stats = _kv_update_single_perf(iTList, op)
+    return
+
+
+def addcmul_sinf(iTList, oTList, op, **kwargs):
+    """Shape inference for Addcmul (a + value * b * c): output = the broadcast of the three inputs' shapes.
+    One ternary LLK op: two multiplies and one add per output element."""
+    assert len(iTList) == 3 and len(oTList) == 1
+    shapes = [require_shape_list(t.shape, "Addcmul: input shapes must be known") for t in iTList]
+    out_shape = list(multidirectional_broadcast_shape_inference(shapes))
+    oTList[0].shape = out_shape
+    oTList[0].dtype = iTList[0].dtype
+    perf = _storage_perf(iTList, oTList, op)
+    n = _nelems(out_shape)
+    perf['instrs'] = {'mul': 2 * n, 'add': n}
+    op.perf_stats = perf
+    return
+
+
+def gated_delta_attn_seq_sinf(iTList, oTList, op, **kwargs):
+    """Shape inference and analytical cost for GatedDeltaAttnSeq (tt-metal transformer/gated_delta_attn).
+
+    Inputs: L_unit [BH,NC,C,C], v_beta_sc [BH,NC,C,Dv], k_bd_sc [BH,NC,C,Dk], intra_attn [BH,NC,C,C],
+    q_decay [BH,NC,C,Dk], k_decay_t [BH,NC,Dk,C], dl_exp [BH,NC,1,1], L_inv [BH,NC,C,32], [initial_state [BH,Dk,Dv]].
+    Outputs: output [BH,NC,C,Dv], final_state [BH,Dk,Dv].
+
+    MACs per (head, chunk), from the kernel's per-chunk steps (kernels/compute/gated_delta_attn.cpp): blocked forward
+    substitution of v_beta_sc and k_bd_sc against L_unit (32-wide diagonal blocks via L_inv, then the strictly lower
+    off-diagonal blocks: (32*C + C*C/2) * D each); v_new = v_cor - k_cum S (C*Dk*Dv); out = q_decay S + intra v_new
+    (C*Dk*Dv + C*C*Dv); S = S*dl_exp + k_decay_t^T v_new (Dk*Dv + Dk*C*Dv).
+
+    LIMITATION: the kernel runs one core per head (BH cores) with the chunks in sequence on that core, while the
+    backend costs every op as if it used the whole grid, so this analytical time is optimistic. It is an estimate
+    to be replaced by measured (MST) data."""
+    assert 8 <= len(iTList) <= 9 and len(oTList) == 2
+    vb = require_shape_list(iTList[1].shape, "GatedDeltaAttnSeq: v_beta_sc shape must be known")
+    kb = require_shape_list(iTList[2].shape, "GatedDeltaAttnSeq: k_bd_sc shape must be known")
+    bh, nc, c, dv = (int(x) for x in vb)
+    dk = int(kb[-1])
+    oTList[0].shape = [bh, nc, c, dv]
+    oTList[0].dtype = iTList[1].dtype
+    oTList[1].shape = [bh, dk, dv]
+    oTList[1].dtype = iTList[1].dtype
+    subst = (32 * c + c * c // 2) * (dv + dk)
+    per_chunk = subst + 3 * c * dk * dv + c * c * dv + dk * dv
+    perf = _storage_perf(iTList, oTList, op)
+    perf['instrs'] = {'mac': bh * nc * per_chunk}
+    op.perf_stats = perf
+    return
+
+
+def chunk_gated_delta_rule_sinf(iTList, oTList, op, **kwargs):
+    """Shape inference and analytical cost for ChunkGatedDeltaRule (tt-metal transformer/chunk_gated_delta_rule).
+
+    Inputs: q, k, v, g, beta, then whichever of initial_state, eye, tril, ones, masks the caller passed.
+    Outputs: o ([B,T,HV,V] ROW_MAJOR, or [B*HV,T,V] when output_head_major), then final_state [B,HV,K,V] fp32 when
+    output_final_state. The builder records chunk_size, key_dim, value_dim and value_heads in the attrs.
+
+    MACs per (batch, value head, chunk of C tokens), from the chunked delta rule the op implements: q k^T and
+    k_beta k^T (2 C^2 K); the WY inverse of the C x C lower-triangular system (C^3 / 3); w and u (C^2 (K + V));
+    w S, q S and k^T v_new (3 C K V); the intra-chunk attention times v_new (C^2 V).
+
+    LIMITATION: the op's fused / phased program configs spread heads over a subset of the grid; the backend costs
+    every op as if it used the whole grid, so this analytical time is optimistic. It is an estimate to be replaced
+    by measured (MST) data."""
+    assert 5 <= len(iTList) <= 10 and 1 <= len(oTList) <= 2
+    g_shape = require_shape_list(iTList[3].shape, "ChunkGatedDeltaRule: g shape must be known")
+    b, t = int(g_shape[0]), int(g_shape[1])
+    hv = int(op.attrs['value_heads'])
+    k_dim, v_dim, c = int(op.attrs['key_dim']), int(op.attrs['value_dim']), int(op.attrs['chunk_size'])
+    if op.attrs.get('output_head_major'):
+        oTList[0].shape = [b * hv, t, v_dim]
+    else:
+        oTList[0].shape = [b, t, hv, v_dim]
+    oTList[0].dtype = iTList[2].dtype
+    if len(oTList) == 2:
+        oTList[1].shape = [b, hv, k_dim, v_dim]
+        oTList[1].dtype = np.dtype(np.float32)
+    n_chunks = -(-t // c)
+    per_chunk = 2 * c * c * k_dim + (c ** 3) // 3 + c * c * (k_dim + v_dim) + 3 * c * k_dim * v_dim + c * c * v_dim
+    perf = _storage_perf(iTList, oTList, op)
+    perf['instrs'] = {'mac': b * hv * n_chunks * per_chunk}
+    op.perf_stats = perf
+    return
+
+
 def rotary_embedding_llama_sinf(iTList, oTList, op, **kwargs):
     """Shape inference for RotaryEmbeddingLlama (prefill): output = in0 (x) shape.
 
@@ -1179,6 +1332,10 @@ def sdpa_sinf(iTList, oTList, op, **kwargs):
     oTList[0].shape = list(q_shape)
     oTList[0].dtype = Q.dtype
 
+    # Chunked prefill over a paged cache: region sizing by the causal prefix.
+    if op.attrs.get('chunked'):
+        op.perf_stats = _kv_sdpa_chunked_perf(iTList, oTList, op)
+        return
     # Decode form (the decode builders set attrs['decode']) with a declared position: region sizing.
     pos = _kv_cache_pos(Q) if op.attrs.get('decode') else None
     if pos is not None:
@@ -1215,6 +1372,10 @@ def register_layout_ops():
         ['ManualSeed', 'ARITY_VARIADIC[1-2]->1', d, 'COMMON', 24, 21, 2, 1, 1, 1, manual_seed_sinf, True, True, True, True, True],
         # arity up to 6: HW SamplingDeviceOperation takes a preallocated output_tensor as input_5.
         ['Sampling', 'ARITY_VARIADIC[2-6]->1', d, 'COMMON', 24, 21, 6, 2, 1, 1, sampling_sinf, True, True, True, True, True],
+        ['PagedUpdateCache', 'ARITY_VARIADIC[2-4]->1', d, 'COMMON', 24, 21, 4, 2, 1, 1, paged_update_cache_sinf, True, True, True, True, True],
+        ['Addcmul', 'ARITY_3->1', d, 'COMMON', 24, 21, 3, 3, 1, 1, addcmul_sinf, True, True, True, True, True],
+        ['GatedDeltaAttnSeq', 'ARITY_VARIADIC[8-9]->2', d, 'COMMON', 24, 21, 9, 8, 2, 2, gated_delta_attn_seq_sinf, True, True, True, True, True],
+        ['ChunkGatedDeltaRule', 'ARITY_VARIADIC[5-10]->VARIADIC[1-2]', d, 'COMMON', 24, 21, 10, 5, 2, 1, chunk_gated_delta_rule_sinf, True, True, True, True, True],
     ]
     register_ops('layout', _optbl)
     return

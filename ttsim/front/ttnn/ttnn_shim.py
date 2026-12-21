@@ -3514,6 +3514,131 @@ def nlp_concat_heads_decode_op(input_tensor, num_heads=None, memory_config=None,
     return out_tensor
 
 
+def paged_update_cache_op(cache, input_tensor, update_idxs_tensor=None, page_table=None,
+                          memory_config=None, element_size=2):
+    """PagedUpdateCache (decode): write one token per user into a single KV cache, in place.
+
+    Mirrors ttnn.experimental.paged_update_cache (tt-metal
+    ttnn/cpp/ttnn/operations/experimental/paged_cache/). Output = cache shape.
+    """
+    assert cache.device is not None, "paged_update_cache_op requires cache on device"
+    op_name = generate_new_op_name()
+    in_tensors = [t for t in (cache, input_tensor, update_idxs_tensor, page_table) if t is not None]
+    out_tensor = Tensor(
+        name=op_name + '.out', shape=cache.logical_shape()._shape, dtype=cache.dtype,
+        layout=cache.get_layout(), op_out=[op_name], device=cache.device,
+    )
+    for t in in_tensors:
+        t.op_in.append(op_name)
+    opinfo = {
+        'name': op_name,
+        'optype': 'PagedUpdateCache',
+        'inList': [t.name for t in in_tensors],
+        'outList': [out_tensor.name],
+        # Roles of the optional index inputs (None inputs are dropped from inList), read by
+        # ttsim_layout._kv_update_single_perf.
+        'attrs': {'element_size': element_size, 'has_update_idxs': update_idxs_tensor is not None,
+                  'has_page_table': page_table is not None},
+    }
+    opobj = SimOp(opinfo)
+    _run_perf_counts(opobj, in_tensors, [out_tensor], dtype_sources=[([cache], [out_tensor])])
+    out_tensor._memory_config = memory_config if memory_config is not None else getattr(cache, '_memory_config', None)
+    cache.device.add_op(opobj)
+    return out_tensor
+
+
+def gated_delta_attn_seq_op(L_unit, v_beta_sc, k_bd_sc, intra_attn, q_decay, k_decay_t, dl_exp, L_inv,
+                            initial_state=None, memory_config=None, element_size=4):
+    """GatedDeltaAttnSeq: Gated DeltaNet sequential inter-chunk scan (prefill).
+
+    Mirrors ttnn.transformer.gated_delta_attn_seq (tt-metal
+    ttnn/cpp/ttnn/operations/transformer/gated_delta_attn/). All inputs are fp32.
+    Returns (output [BH, NC, C, Dv], final_state [BH, Dk, Dv]).
+    """
+    assert L_unit.device is not None, "gated_delta_attn_seq_op requires inputs on device"
+    vb_shape = list(v_beta_sc.logical_shape()._shape)
+    kb_shape = list(k_bd_sc.logical_shape()._shape)
+    if len(vb_shape) != 4 or len(kb_shape) != 4:
+        raise ValueError(f"gated_delta_attn_seq: v_beta_sc and k_bd_sc must be rank 4, got {vb_shape} and {kb_shape}")
+    bh, dk, dv = vb_shape[0], kb_shape[-1], vb_shape[-1]
+    op_name = generate_new_op_name()
+    in_tensors = [t for t in (L_unit, v_beta_sc, k_bd_sc, intra_attn, q_decay, k_decay_t, dl_exp, L_inv,
+                              initial_state) if t is not None]
+    out = Tensor(name=op_name + '.out.0', shape=vb_shape, dtype=v_beta_sc.dtype,
+                 layout=v_beta_sc.get_layout(), op_out=[op_name], device=L_unit.device)
+    state = Tensor(name=op_name + '.out.1', shape=[bh, dk, dv], dtype=v_beta_sc.dtype,
+                   layout=v_beta_sc.get_layout(), op_out=[op_name], device=L_unit.device)
+    for t in in_tensors:
+        t.op_in.append(op_name)
+    opinfo = {
+        'name': op_name,
+        'optype': 'GatedDeltaAttnSeq',
+        'inList': [t.name for t in in_tensors],
+        'outList': [out.name, state.name],
+        'attrs': {'element_size': element_size, 'has_initial_state': initial_state is not None},
+    }
+    opobj = SimOp(opinfo)
+    _run_perf_counts(opobj, in_tensors, [out, state], dtype_sources=[([v_beta_sc], [out, state])])
+    out._memory_config = memory_config if memory_config is not None else DRAM_MEMORY_CONFIG
+    state._memory_config = out._memory_config
+    L_unit.device.add_op(opobj)
+    return out, state
+
+
+def chunk_gated_delta_rule_op(q, k, v, g, beta, *, scale=None, initial_state=None, output_final_state=False,
+                              chunk_size=64, output_head_major=False, eye=None, tril=None, ones=None, masks=None,
+                              num_key_heads=None, memory_config=None, element_size=2):
+    """ChunkGatedDeltaRule: fused chunked Gated DeltaNet (prefill).
+
+    Mirrors ttnn.transformer.chunk_gated_delta_rule (tt-metal
+    ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/chunk_gated_delta_rule.hpp).
+    q/k are [B, T, H, K] or flat [B, T, H*K]; v is [B, T, HV, V] or flat [B, T, HV*V]; g/beta are [B, T, HV].
+    Returns (o, final_state): o is [B, T, HV, V] ROW_MAJOR, or [B*HV, T, V] TILE when ``output_head_major``;
+    final_state is [B, HV, K, V] fp32 when ``output_final_state``, else None.
+    """
+    assert q.device is not None, "chunk_gated_delta_rule_op requires inputs on device"
+    q_shape = list(q.logical_shape()._shape)
+    v_shape = list(v.logical_shape()._shape)
+    g_shape = list(g.logical_shape()._shape)
+    b, t, hv = g_shape[0], g_shape[1], g_shape[-1]
+    dv = v_shape[-1] if len(v_shape) == 4 else v_shape[-1] // hv
+    if len(q_shape) == 4:
+        dk = q_shape[-1]
+    else:
+        # Flat q: the op reads the key head count from num_key_heads, else assumes K == V (H = HV).
+        dk = q_shape[-1] // (num_key_heads if num_key_heads is not None else hv)
+    op_name = generate_new_op_name()
+    in_tensors = [x for x in (q, k, v, g, beta, initial_state, eye, tril, ones, masks) if x is not None]
+    if output_head_major:
+        o = Tensor(name=op_name + '.out.0', shape=[b * hv, t, dv], dtype=v.dtype, layout=Layout.TILE_LAYOUT,
+                   op_out=[op_name], device=q.device)
+    else:
+        o = Tensor(name=op_name + '.out.0', shape=[b, t, hv, dv], dtype=v.dtype, layout=Layout.ROW_MAJOR_LAYOUT,
+                   op_out=[op_name], device=q.device)
+    out_tensors = [o]
+    if output_final_state:
+        state = Tensor(name=op_name + '.out.1', shape=[b, hv, dk, dv], dtype=DataType.FLOAT32,
+                       layout=Layout.TILE_LAYOUT, op_out=[op_name], device=q.device)
+        out_tensors.append(state)
+    for x in in_tensors:
+        x.op_in.append(op_name)
+    opinfo = {
+        'name': op_name,
+        'optype': 'ChunkGatedDeltaRule',
+        'inList': [x.name for x in in_tensors],
+        'outList': [x.name for x in out_tensors],
+        'attrs': {'element_size': element_size, 'chunk_size': int(chunk_size), 'key_dim': int(dk),
+                  'value_dim': int(dv), 'value_heads': int(hv), 'output_head_major': bool(output_head_major),
+                  'output_final_state': bool(output_final_state)},
+    }
+    opobj = SimOp(opinfo)
+    _run_perf_counts(opobj, in_tensors, out_tensors)
+    for x in out_tensors:
+        x._memory_config = memory_config if memory_config is not None else DRAM_MEMORY_CONFIG
+    q.device.add_op(opobj)
+    return o, (out_tensors[1] if output_final_state else None)
+
+
 def scaled_dot_product_attention_op(q, k, v, *extra_inputs, memory_config=None,
                                     element_size=2, compute_kernel_config=None, **attrs):
     """ScaledDotProductAttention: prefill (q,k,v) or decode/paged (q, k_cache, v_cache, ...).

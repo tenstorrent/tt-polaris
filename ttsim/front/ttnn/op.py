@@ -36,7 +36,7 @@ from typing import Any, Optional, Sequence, Union
 
 from .buffer import BufferType, ShardOrientation, TensorMemoryLayout
 from .memory import MemoryConfig
-from .tensor import DataType, Layout, Tensor, generate_new_op_name, require_ttnn_tensor, zeros
+from .tensor import DataType, Layout, Tensor, generate_new_op_name, require_ttnn_tensor, typecast, zeros
 from .fidelity import record_fidelity_inputs
 from ttsim.utils.math_fidelity import CONV_1X1
 from .types import TILE_HEIGHT, TILE_WIDTH
@@ -728,6 +728,13 @@ def as_pp(args_list, kwargs_dict):
     in_shape = require_shape_list(
         input_tensor.shape, "ttnn.slice input shape must be set"
     )
+    # tt-metal's list form: ttnn.slice(x, slice_start, slice_end[, slice_step]) with one int per dim.
+    if len(args_list) >= 3 and isinstance(args_list[1], (list, tuple)) and isinstance(args_list[2], (list, tuple)):
+        assert "slice" not in kwargs_dict, "ttnn.slice: bounds given both as lists and as slice="
+        steps = args_list[3] if len(args_list) >= 4 and args_list[3] is not None else [1] * len(args_list[1])
+        kwargs_dict["slice"] = tuple(builtins.slice(int(s), int(e), int(st))
+                                     for s, e, st in zip(args_list[1], args_list[2], steps))
+        args_list = (input_tensor,)
     slice_spec = kwargs_dict.get("slice", None)
     starts, ends = kwargs_dict.pop("starts", None), kwargs_dict.pop("ends", None)
     if starts is None and ends is None:
@@ -940,6 +947,40 @@ class transformer:
                      **_sdpa_decode_attrs(cur_pos_tensor, page_table_tensor, sliding_window_size,
                                           program_config, compute_kernel_config))
 
+    @staticmethod
+    def chunked_scaled_dot_product_attention(q, k, v, page_table_tensor, chunk_start_idx=None, *,
+                                             chunk_start_idx_tensor=None, scale=None,
+                                             compute_kernel_config=None, program_config=None,
+                                             memory_config=None, **kwargs):
+        """Chunked prefill SDPA over a paged KV cache (tt-metal sdpa.cpp chunked_scaled_dot_product_attention:
+        the same SDPA device op, causal, with the page table and an optional chunk-start tensor as extra
+        inputs); output = q shape."""
+        from .ttnn_shim import scaled_dot_product_attention_op as _sdpa
+        attrs: dict[str, Any] = {'chunked': True, 'is_causal': True, 'scale': scale}
+        if chunk_start_idx is not None:
+            attrs['chunk_start_idx'] = int(chunk_start_idx)
+        return _sdpa(q, k, v, page_table_tensor, chunk_start_idx_tensor, memory_config=memory_config, **attrs)
+
+    @staticmethod
+    def gated_delta_attn_seq(L_unit, v_beta_sc, k_bd_sc, intra_attn, q_decay, k_decay_t, dl_exp, L_inv, *,
+                             initial_state=None, memory_config=None, compute_kernel_config=None):
+        """Gated DeltaNet sequential inter-chunk scan; returns (output, final_state)."""
+        from .ttnn_shim import gated_delta_attn_seq_op as _gdas
+        return _gdas(L_unit, v_beta_sc, k_bd_sc, intra_attn, q_decay, k_decay_t, dl_exp, L_inv,
+                     initial_state=initial_state, memory_config=memory_config)
+
+    @staticmethod
+    def chunk_gated_delta_rule(q, k, v, g, beta, *, scale=None, initial_state=None, output_final_state=False,
+                               chunk_size=64, use_qk_l2norm=False, output_head_major=False, program_config=None,
+                               wy_inverse=None, memory_config=None, compute_kernel_config=None, eye=None,
+                               tril=None, ones=None, masks=None, num_key_heads=None):
+        """Fused chunked Gated DeltaNet; returns (o, final_state or None)."""
+        from .ttnn_shim import chunk_gated_delta_rule_op as _cgdr
+        return _cgdr(q, k, v, g, beta, scale=scale, initial_state=initial_state,
+                     output_final_state=output_final_state, chunk_size=chunk_size,
+                     output_head_major=output_head_major, eye=eye, tril=tril, ones=ones, masks=masks,
+                     num_key_heads=num_key_heads, memory_config=memory_config)
+
 
 class experimental:
     def __init__(self):
@@ -995,6 +1036,15 @@ class experimental:
         from .ttnn_shim import paged_fused_update_cache_op as _upd
         return _upd(k_cache, k, v_cache, v, update_idxs_tensor=update_idxs_tensor,
                     page_table=page_table, memory_config=memory_config)
+
+    @staticmethod
+    def paged_update_cache(cache, input_tensor, *, update_idxs=None, update_idxs_tensor=None,
+                           page_table=None, batch_offset=0, compute_kernel_config=None, memory_config=None):
+        """Decode KV-cache update of one cache (in place); output = cache shape. A host ``update_idxs`` list is
+        not a device input."""
+        from .ttnn_shim import paged_update_cache_op as _upd1
+        return _upd1(cache, input_tensor, update_idxs_tensor=update_idxs_tensor, page_table=page_table,
+                     memory_config=memory_config)
 
     @staticmethod
     def nlp_create_qkv_heads_decode(input_tensor, *, num_heads, num_kv_heads=None,
@@ -1067,6 +1117,14 @@ log         = single_output_immediate_op('Log')
 min         = single_output_immediate_op('Min')
 max         = single_output_immediate_op('Max')
 sqrt        = single_output_immediate_op('Sqrt')
+softplus    = single_output_immediate_op('Softplus')
+reciprocal  = single_output_immediate_op('Reciprocal')
+
+
+def clip(input_tensor, min=None, max=None, **kwargs):
+    """ttnn.clip: same device op as ttnn.clamp (one unary Clip). Accepts the bounds positionally, as
+    tt-metal does, and records them as attrs."""
+    return clamp(input_tensor, min=min, max=max, **kwargs)
 
 class UnaryOpType:
     """Fused unary activations for binary ops — mirrors ttnn.UnaryOpType.
@@ -1089,6 +1147,7 @@ class UnaryOpType:
 add = single_output_immediate_op("Add")
 sub = single_output_immediate_op("Sub")
 multiply = single_output_immediate_op("Mul")
+mul = multiply  # ttnn.mul is an alias of ttnn.multiply (same BinaryNg device op)
 subtract = single_output_immediate_op("Sub")
 div = single_output_immediate_op("Div")
 pow = single_output_immediate_op("Pow")
@@ -1099,6 +1158,10 @@ exp = single_output_immediate_op("Exp")
 
 # Pointwise Ternary
 where = single_output_immediate_op("Where", preprocess=where_pp)
+# ttnn.addcmul(a, b, c, value=1.0) = a + value * b * c. tt-metal runs it as one ternary LLK op unless the
+# broadcast is invalid or a block-float input meets a sub-tile broadcast (ternary.cpp addcmul fallback),
+# which TT-Polaris does not model.
+addcmul = single_output_immediate_op("Addcmul")
 nonzero = single_output_immediate_op("NonZero")
 
 # Reduction
@@ -1146,6 +1209,73 @@ split = multiple_output_immediate_op("Split", preprocess=split_pp)
 # ttnn.slice(x, slice=(...)) — arity-1 Slice op (bounds via the 'slice' spec -> output_shape attr,
 # consumed by slice_sinf's arity-1 branch). Matches HW SliceDeviceOperation (arity-1).
 slice = single_output_immediate_op("Slice", preprocess=as_pp)
+
+
+def chunk(input_tensor, num_chunks, dim=0):
+    """ttnn.chunk: one Slice per chunk along ``dim``, as tt-metal does (data_movement/chunk/chunk.cpp).
+    A chunk holds ceil(size / num_chunks) positions; the last may be shorter."""
+    require_ttnn_tensor(input_tensor, "ttnn.chunk input")
+    shape = list(input_tensor.logical_shape()._shape)
+    dim = dim + len(shape) if dim < 0 else dim
+    size = shape[dim]
+    chunk_size = -(-size // num_chunks)
+    chunks = []
+    for start in range(0, size, chunk_size):
+        end = builtins.min(start + chunk_size, size)
+        spec = tuple(builtins.slice(start, end) if i == dim else builtins.slice(None) for i in range(len(shape)))
+        chunks.append(slice(input_tensor, slice=spec))
+    return chunks
+
+
+def repeat_interleave(input_tensor, repeats, dim, memory_config=None):
+    """ttnn.repeat_interleave on the native path that tt-metal takes for an interleaved TILE tensor repeated on
+    the second-to-last dim (data_movement/repeat_interleave/repeat_interleave.cpp repeat_interleave_native):
+    [typecast to bf16 for block-float] -> to_layout(ROW_MAJOR) -> unsqueeze -> concat x repeats -> reshape ->
+    to_layout(original) -> [typecast back]. The codegen path and the last-dim, sharded and rank-1 branches are
+    not modelled and raise NotImplementedError."""
+    from .ttnn_shim import to_layout as _to_layout, ttnn_reshape as _reshape
+    require_ttnn_tensor(input_tensor, "ttnn.repeat_interleave input")
+    shape = list(input_tensor.logical_shape()._shape)
+    rank = len(shape)
+    dim = dim + rank if dim < 0 else dim
+    if repeats == 1:
+        return input_tensor
+    if rank < 2 or dim != rank - 2 or input_tensor.get_layout() != Layout.TILE_LAYOUT:
+        raise NotImplementedError(
+            f"repeat_interleave: only a TILE tensor repeated on its second-to-last dim is modelled "
+            f"(shape {shape}, dim {dim}, layout {input_tensor.get_layout()})")
+    mc = getattr(input_tensor, '_memory_config', None)
+    if mc is not None and mc.is_sharded():
+        raise NotImplementedError("repeat_interleave: the sharded round-trip branch is not modelled")
+    if repeats > 32:
+        raise NotImplementedError("repeat_interleave: more than 32 repeats (batched concat) is not modelled")
+    orig_dtype = getattr(input_tensor, '_ttnn_dtype', None)
+    block_float = orig_dtype in _COMPACT_DTYPES
+    x = typecast(input_tensor, DataType.BFLOAT16) if block_float else input_tensor
+    x = _to_layout(x, Layout.ROW_MAJOR_LAYOUT)
+    x = x.unsqueeze(dim + 1)
+    x = concat([x] * repeats, dim + 1)
+    out_shape = list(shape)
+    out_shape[dim] *= repeats
+    x = _reshape(x, out_shape)
+    x = _to_layout(x, Layout.TILE_LAYOUT)
+    if block_float:
+        x = typecast(x, orig_dtype)
+    if memory_config is not None:
+        x._memory_config = memory_config
+    return x
+
+
+def copy(input_a, input_b):
+    """ttnn.copy(input_a, input_b): copy ``input_a`` into the preallocated ``input_b`` (one Copy op). Returns the
+    op's output, shaped like ``input_b``."""
+    from .ttnn_shim import copy_op as _copy_op
+    require_ttnn_tensor(input_a, "ttnn.copy input_a")
+    require_ttnn_tensor(input_b, "ttnn.copy input_b")
+    if list(input_a.logical_shape()._shape) != list(input_b.logical_shape()._shape):
+        raise ValueError(f"ttnn.copy: shapes differ: {input_a.logical_shape()} vs {input_b.logical_shape()}")
+    mc = getattr(input_b, '_memory_config', None) or MemoryConfig(TensorMemoryLayout.INTERLEAVED, BufferType.DRAM)
+    return _copy_op(input_a, mc)
 
 # Normalization
 layer_norm = single_output_immediate_op("LayerNormalization", preprocess=layer_norm_pp)

@@ -68,7 +68,12 @@ PROFILER_PREFIX_RULES: tuple[tuple[str, str], ...] = (
     ("RotaryEmbeddingLlamaFusedQK", "rotaryembeddingllamafusedqk"),
     ("RotaryEmbeddingLlama", "rotaryembeddingllama"),
     ("PagedFusedUpdateCache", "pagedfusedupdatecache"),
+    ("PagedUpdateCache", "pagedupdatecache"),
     ("PagedFillCache", "pagedfillcache"),
+    # Gated DeltaNet (Qwen3.5) kernels — canonical = lowercased shim optype. ChunkGdnDeviceOperation is
+    # ttnn.transformer.chunk_gated_delta_rule (shim optype ChunkGatedDeltaRule).
+    ("GatedDeltaAttnSeq", "gateddeltaattnseq"),
+    ("ChunkGdn", "chunkgateddeltarule"),
     ("Sdpa", "scaleddotproductattention"),
     # decode sampling-tail ops — canonical = lowercased shim optype (sim/HW agree).
     ("TopK", "topk"),

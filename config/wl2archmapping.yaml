@@ -41,8 +41,9 @@ op_fusion_spec:
 
 op_rsrc_spec:
   compute:
-    matrix: [Matmul, Conv, ConvTranspose, Einsum, Gemm, MultiheadAttention, ScaledDotProductAttention]
-    vector: [Abs, Add, And, ArgMax, AveragePool,
+    matrix: [Matmul, Conv, ConvTranspose, Einsum, Gemm, MultiheadAttention, ScaledDotProductAttention,
+             GatedDeltaAttnSeq, ChunkGatedDeltaRule] # Gated DeltaNet fused kernels (Qwen3.5) from ttnn_shim
+    vector: [Abs, Add, Addcmul, And, ArgMax, AveragePool,
              BatchNormalization,
              Cast, Clip, Concat, Constant, ConstantOfShape, Copy, Cos, CumSum,
              DequantizeLinear, Div, Dropout,
@@ -57,7 +58,7 @@ op_rsrc_spec:
              LayerNormalization, LeakyRelu, LessOrEqual, Log, Less,
              Max, MaxPool, Mean, Min, Mish, Mod, Mul,
              Neg, Not, ConcatHeads, CreateQKVHeads, NLPCreateQKVHeadsDecode, NLPConcatHeadsDecode, # transformer head ops (prefill+decode) from ttnn_shim
-             RotaryEmbeddingLlama, RotaryEmbeddingLlamaFusedQK, PagedFillCache, PagedFusedUpdateCache, NonMaxSuppression, NonZero, # transformer rope/cache ops from ttnn_shim
+             RotaryEmbeddingLlama, RotaryEmbeddingLlamaFusedQK, PagedFillCache, PagedFusedUpdateCache, PagedUpdateCache, NonMaxSuppression, NonZero, # transformer rope/cache ops from ttnn_shim
              PlusOne, ManualSeed, Sampling, # decode sampling-tail ops from ttnn_shim
              Pad, Permute, Pow,
              QuantizeLinear,
