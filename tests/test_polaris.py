@@ -4,6 +4,7 @@
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.common import reset_typespec
@@ -256,3 +257,49 @@ def test_polaris_cli_exits_zero_on_valid_run(tmp_path):
     res = _run_polaris_cli(['--filterarch', 'Q1_A1', '--filterwli', 'rn50_b1'], tmp_path)
     assert res.returncode == 0, \
         f"polaris.py should exit 0 on a valid run; got {res.returncode}\n{res.stdout}\n{res.stderr}"
+
+
+def _run_execute_wl_on_dev(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wlgroup: str,
+                           disable_fusion: bool) -> bool:
+    """Run execute_wl_on_dev on one stubbed workload and return the disable_fusion
+    that reached Device.execute_graph."""
+    seen: dict[str, bool] = {}
+
+    class FakeDevice:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            pass
+
+        def execute_graph(self, wlgraph: Any, wlmapspec: Any, *, disable_fusion: bool = False) -> None:
+            seen['disable_fusion'] = disable_fusion
+
+    class FakeStats:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            pass
+
+        def dump_stats(self, devfreq: Any) -> dict[str, Any]:
+            return {}
+
+    class FakeDev:
+        operator_lookup_hybrid_curve = False
+
+    monkeypatch.setattr(polaris, 'get_wlgraph', lambda *a, **kw: (object(), object()))
+    monkeypatch.setattr(polaris, 'Device', FakeDevice)
+    monkeypatch.setattr(polaris, 'HLMStats', FakeStats)
+    workloads = [(wlgroup, 'wl', 'wli', {'path': 'p', 'cfg': {'bs': 1}}, None)]
+    failures, _ = polaris.execute_wl_on_dev(
+        workloads, [('dev', None)], None, {'dev': FakeDev()}, object(), {}, tmp_path, 'study',
+        False, None, False, disable_fusion=disable_fusion)
+    assert failures == 0
+    return seen['disable_fusion']
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('wlgroup, flag, expected', [
+    ('TTNN', False, True),
+    ('TTNN', True, True),
+    ('ONNX', False, False),
+    ('ONNX', True, True),
+])
+def test_execute_wl_on_dev_skips_fusion_for_ttnn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wlgroup: str,
+                                                 flag: bool, expected: bool) -> None:
+    assert _run_execute_wl_on_dev(monkeypatch, tmp_path, wlgroup, flag) is expected

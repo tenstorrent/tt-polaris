@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from ttsim.back.device import Device
+from ttsim.back.device import UNFUSED_WLGROUPS, Device, graph_fusion_disabled
 
 
 class MockIPGroup:
@@ -127,3 +127,23 @@ def test_execute_graph_fusion_calls_fuse_nodes_by_default():
     device.execute_graph(graph, wlmapspec, disable_fusion=False)
 
     fuse_nodes.assert_called_once_with(wlmapspec.fusion_spec)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('wlgroup, disable_fusion, expected', [
+    ('TTNN', False, True),    # TTNN never fuses: the shim emits one op per device kernel
+    ('TTNN', True, True),
+    ('ONNX', False, False),   # other groups fuse unless --disable-fusion
+    ('ONNX', True, True),
+    ('TTSIM', False, False),
+    ('TTSIM', True, True),
+])
+def test_graph_fusion_disabled(wlgroup: str, disable_fusion: bool, expected: bool) -> None:
+    assert graph_fusion_disabled(wlgroup, disable_fusion) is expected
+
+
+@pytest.mark.unit
+def test_graph_fusion_disabled_default_flag() -> None:
+    assert graph_fusion_disabled('TTNN') is True
+    assert graph_fusion_disabled('ONNX') is False
+    assert UNFUSED_WLGROUPS == frozenset({'TTNN'})

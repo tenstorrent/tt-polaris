@@ -19,6 +19,20 @@ DEBUG   = LOG.debug
 ERROR   = LOG.error
 WARNING = LOG.warning
 
+# Workload groups whose front end emits one op per device kernel, so graph-level op fusion
+# (wlmapspec.fusion_spec) would merge kernels the hardware runs separately. The TTNN shim
+# already emits the kernels tt-metal fuses as single ops (linear with bias and activation,
+# binary ops with fused activations, RotaryEmbeddingLlamaFusedQK, PagedFusedUpdateCache,
+# SDPA); a Softmax or Mul after a MatMul is its own kernel on hardware.
+UNFUSED_WLGROUPS: frozenset[str] = frozenset({'TTNN'})
+
+
+def graph_fusion_disabled(wlgroup: str, disable_fusion: bool = False) -> bool:
+    """True when Device.execute_graph must skip graph op fusion: --disable-fusion was given,
+    or the workload group is in UNFUSED_WLGROUPS."""
+    return disable_fusion or wlgroup in UNFUSED_WLGROUPS
+
+
 class Component:
     def __init__(self, name: str, atype: str, **kwargs):
         self.name = name
@@ -220,15 +234,13 @@ class Device:
         wlgraph.remove_nodes(wlmapspec.removal_spec)
 
         # 5) GRAPH OPTIMIZATION: FUSE NODES IF POSSIBLE
-        # Note: even when a LUT is loaded, fusion still runs here.  The
-        # per-op correction happens later in get_exec_stats: any fused op
-        # that receives a LUT hit has its fused_in_optimization flag cleared
-        # so it keeps its real hardware timing.  This is preferable to a
-        # global --disable-fusion because it only reverts fusion for ops
-        # that have actual measured data, while ops without LUT entries
-        # still benefit from analytical fusion.
+        # Callers pass disable_fusion=True for --disable-fusion and for workload groups whose
+        # ops are already one per device kernel (graph_fusion_disabled, UNFUSED_WLGROUPS: TTNN).
+        # Otherwise fusion runs even when a LUT is loaded; the per-op correction happens
+        # later in get_exec_stats: any fused op that receives a LUT hit has its
+        # fused_in_optimization flag cleared so it keeps its real hardware timing.
         if disable_fusion:
-            DEBUG('Skipping graph op fusion (--disable-fusion)')
+            DEBUG('Skipping graph op fusion (--disable-fusion or a workload group in UNFUSED_WLGROUPS)')
         else:
             fusion_candidates = wlgraph.fuse_nodes(wlmapspec.fusion_spec)
 
@@ -938,14 +950,11 @@ class Device:
                 # Calculate ideal_msecs from ideal_cycles
                 ideal_msecs = ideal_cycles / dev_freq_MHz / 1e3
 
-                # The LUT provides measured per-op hardware timing where the
-                # device executes each op individually (no fusion).  When a
-                # fused op gets a LUT hit, revert its fused_in_optimization
-                # flag so it keeps its real duration instead of being zeroed
-                # out below.  The parent op likewise uses standalone cycles
-                # (see use_fused above) so there is no double-counting.
-                # This is preferred over the global --disable-fusion knob
-                # because non-LUT ops still benefit from analytical fusion.
+                # Restore a fused op's standalone LUT duration instead of
+                # zeroing it. A child miss can be lost when the group head
+                # hits, or a child hit can be double-counted when the head
+                # misses and fused_op_cycles are used. TTNN avoids this by
+                # skipping fusion; ONNX and TTSIM retain existing behavior.
                 if op.fused_in_optimization:
                     op.fused_in_optimization = False
 

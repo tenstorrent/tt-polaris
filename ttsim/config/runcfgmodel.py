@@ -126,7 +126,8 @@ class PolarisRunConfig(BaseModel, extra='forbid'):
 
     disable_fusion: Optional[bool] = Field(
         default=False,
-        description='Skip op fusion in Device.execute_graph (polaris --disable-fusion)',
+        description=('Skip op fusion in Device.execute_graph (polaris --disable-fusion); '
+                     'TTNN workloads always skip it'),
     )
 
     ignore_lut: Optional[bool] = Field(
