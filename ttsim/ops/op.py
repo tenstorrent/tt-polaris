@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: (C) 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import numpy as np
 
@@ -53,6 +53,15 @@ class SimOp:
         self.fused_op_cycles         = None
         self.exec_stats              = None
         self._kw_args_defaults       = {}
+        # The compute_kernel_config the caller passed (TTNN shim), kept here rather than in attrs:
+        # attrs feed operator-LUT keys, and a preprocessor (conv2d_pp) may drop it from the kwargs.
+        # Read by the analytical math-fidelity cost (ttsim/back/math_fidelity.py).
+        self.compute_kernel_config: Any = None
+        # The math fidelity tt-metal runs this op's fidelity-sensitive FPU work at ('lofi'..'hifi4'), as the
+        # TTNN shim resolved it when building the op; None when the op has no such work on its path.
+        # fidelity_kernel names the kernel variant where that changes the work (e.g. 'rms_norm').
+        self.math_fidelity: Optional[str] = None
+        self.fidelity_kernel: Optional[str] = None
 
     def __str__(self):
         s  = f"SimOp({self.name}) optype={self.optype}, cls={self.opclass_str}, "

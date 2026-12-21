@@ -3514,7 +3514,7 @@ def nlp_concat_heads_decode_op(input_tensor, num_heads=None, memory_config=None,
 
 
 def scaled_dot_product_attention_op(q, k, v, *extra_inputs, memory_config=None,
-                                    element_size=2, **attrs):
+                                    element_size=2, compute_kernel_config=None, **attrs):
     """ScaledDotProductAttention: prefill (q,k,v) or decode/paged (q, k_cache, v_cache, ...).
 
     Output shape always equals q. Extra positional tensor inputs (cur_pos,
@@ -3547,6 +3547,9 @@ def scaled_dot_product_attention_op(q, k, v, *extra_inputs, memory_config=None,
         'attrs': op_attrs,
     }
     opobj = SimOp(opinfo)
+    from .op import _set_math_fidelity
+    _set_math_fidelity(opobj, 'ScaledDotProductAttention', config=compute_kernel_config, call_kwargs={},
+                       tensors=[q, k, v], device=q.device)
     _run_perf_counts(opobj, in_tensors, [out_tensor], dtype_sources=[([q], [out_tensor])])
     # SDPA materializes a fresh output; on HW it is DRAM-interleaved (it does NOT preserve the
     # sharded q layout — cf. tt_transformers attention.py decode: sdpa-decode output is DRAM-

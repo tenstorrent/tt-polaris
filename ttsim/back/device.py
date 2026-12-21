@@ -11,6 +11,7 @@ from loguru import logger
 
 from ttsim.utils.types import get_bpe, get_sim_dtype
 from ttsim.utils.lfc import resolve_lfc_path
+from ttsim.back import math_fidelity
 from tools.perf_lookup.lookup_operator_perf import resolve_operator_lookup_core_count
 
 LOG     = logger
@@ -84,6 +85,24 @@ class TTDevice:
 
     def __getitem__(self, i):
         return self.arch[i]
+
+
+def _util_factor(op: Any, default: float, attr: str = '_util_factor') -> float:
+    """Peak-equivalent cycles per costed compute cycle recorded on ``op`` under ``attr`` (execute_op:
+    '_util_factor', for the op's own pipe; a fused group's head: '_fused_matrix_util_factor' /
+    '_fused_vector_util_factor'; get_exec_stats: '_exec_matrix_util_factor' / '_exec_vector_util_factor'),
+    or ``default`` when none was recorded (an op that never went through execute_op, e.g. a test double)."""
+    factor = getattr(op, attr, None)
+    return factor if isinstance(factor, (int, float)) and not isinstance(factor, bool) else default
+
+
+def _group_util_factor(parts: list[tuple[int, float]], default: float) -> float:
+    """Cycle-weighted util factor of a fused group's (cycles, factor) parts; exactly ``default`` when no
+    member made extra fidelity passes, so such groups report what they always did."""
+    factors = {f for c, f in parts if c}
+    if len(factors) <= 1:
+        return factors.pop() if factors else default
+    return sum(c * f for c, f in parts) / sum(c for c, _ in parts)
 
 
 # Float slack for the memory-bandwidth validation in Device.get_exec_stats.
@@ -258,6 +277,9 @@ class Device:
                 fused_compute_cycles = first_op.compute_cycles
                 fused_mem_rd_cycles  = first_op.mem_rd_cycles
                 fused_mem_wr_cycles  = last_op.mem_wr_cycles
+                # (cycles, util factor) per fused op, for the group's pipe utilizations
+                matrix_parts = [(fused_matrix_cycles, _util_factor(first_op, self.DG_COMPUTE_UTIL_CONSTANT))]
+                vector_parts = [(fused_vector_cycles, _util_factor(first_op, self.DG_COMPUTE_UTIL_CONSTANT))]
                 for i in range(1, pattern_len):
                     matched_op_name  = fusion_nodes[i]
                     matched_op       = wlgraph.get_op(matched_op_name)
@@ -265,8 +287,12 @@ class Device:
                     matrix_cycles = matched_op.compute_cycles if matched_op.uses_compute_pipe == 'matrix' else 0
                     vector_cycles = matched_op.compute_cycles if matched_op.uses_compute_pipe == 'vector' else 0
 
-                    fused_matrix_cycles += math.ceil(matrix_cycles * (1.0 + self.G_FUSE_OP_OVERLAP_COST_CONSTANT))
-                    fused_vector_cycles += math.ceil(vector_cycles * (1.0 + self.G_FUSE_OP_OVERLAP_COST_CONSTANT))
+                    matrix_cycles_ovl    = math.ceil(matrix_cycles * (1.0 + self.G_FUSE_OP_OVERLAP_COST_CONSTANT))
+                    fused_matrix_cycles += matrix_cycles_ovl
+                    matrix_parts.append((matrix_cycles_ovl, _util_factor(matched_op, self.DG_COMPUTE_UTIL_CONSTANT)))
+                    vector_cycles_ovl    = math.ceil(vector_cycles * (1.0 + self.G_FUSE_OP_OVERLAP_COST_CONSTANT))
+                    fused_vector_cycles += vector_cycles_ovl
+                    vector_parts.append((vector_cycles_ovl, _util_factor(matched_op, self.DG_COMPUTE_UTIL_CONSTANT)))
                     fused_compute_cycles += math.ceil(matched_op.compute_cycles * (1.0 + self.G_FUSE_OP_OVERLAP_COST_CONSTANT))
                     matched_op.fuse_op(first_op_name)
 
@@ -277,6 +303,8 @@ class Device:
                         'mem_rd_cycles' : fused_mem_rd_cycles,
                         'mem_wr_cycles' : fused_mem_wr_cycles,
                         }
+                first_op._fused_matrix_util_factor = _group_util_factor(matrix_parts, self.DG_COMPUTE_UTIL_CONSTANT)
+                first_op._fused_vector_util_factor = _group_util_factor(vector_parts, self.DG_COMPUTE_UTIL_CONSTANT)
 
         return
 
@@ -284,13 +312,29 @@ class Device:
         if TYPE_CHECKING:
             assert op.perf_stats is not None, f"SimOp {op.name} has no perf_stats set, cannot execute"
 
-        #find compute cycles
+        # Find compute cycles.
+        # Every instruction runs at peak * DG_COMPUTE_UTIL_CONSTANT. The fidelity-sensitive FPU work of an
+        # op (matmul MACs, eltwise multiplies, SUM reductions) is charged once per math fidelity pass:
+        # LoFi costs exactly what it always did, HiFi2 twice that work, HiFi3 three, HiFi4 four times.
+        # See ttsim/back/math_fidelity.py.
+        instrs = op.perf_stats['instrs']
+        costed_instrs = math_fidelity.fidelity_instr_counts(op, instrs)
+        # Matmul MACs run at the matrix pipe's LoFi rate, the same for every data format, when the arch
+        # declares it (macs_per_cycle_lofi); the per-precision bf16/fp16 'mac' rate already prices in HiFi4.
+        lofi_mac_ipc: Optional[float] = None
+        if math_fidelity.uses_lofi_mac_rate(op):
+            rate_fn = getattr(self.simconfig_obj, 'lofi_mac_ipc', None)
+            rate = rate_fn(op.uses_compute_pipe) if callable(rate_fn) else None
+            if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0:
+                lofi_mac_ipc = float(rate)
         op.compute_cycles = 0
-        for instr,instr_count in op.perf_stats['instrs'].items():
+        peak_equiv_cycles = 0.0     # sum of instr_count / peak_ipc: the cycles at 100% of peak
+        for instr,instr_count in costed_instrs.items():
             # Enhanced error handling to provide context when instruction lookup fails
             # (e.g., when an operation needs an instruction not in its primary pipe)
             try:
-                peak_ipc = self.simconfig_obj.peak_ipc(op.uses_compute_pipe, instr, op.precision)
+                peak_ipc = (lofi_mac_ipc if instr == 'mac' and lofi_mac_ipc is not None
+                            else self.simconfig_obj.peak_ipc(op.uses_compute_pipe, instr, op.precision))
             except AssertionError as e:
                 raise AssertionError(
                     f"Failed to get peak IPC for operation '{op.name}' (optype={op.optype}): "
@@ -299,6 +343,15 @@ class Device:
                 ) from e
             real_ipc = peak_ipc * self.DG_COMPUTE_UTIL_CONSTANT
             op.compute_cycles += math.ceil(instr_count / real_ipc)
+            peak_equiv_cycles += instrs.get(instr, 0) / peak_ipc
+
+        # Pipe utilization reports peak-equivalent cycles / elapsed cycles: compute_cycles *
+        # DG_COMPUTE_UTIL_CONSTANT for an op at the flat rate (LoFi included, unchanged). An op making
+        # extra fidelity passes records its own, smaller factor for get_exec_stats.
+        if costed_instrs is instrs or op.compute_cycles == 0:
+            op._util_factor = self.DG_COMPUTE_UTIL_CONSTANT
+        else:
+            op._util_factor = peak_equiv_cycles / op.compute_cycles
 
         # Find memory cycles.
         # NOTE: This calculation is done at the unit of bytes to avoid potential ambiguity of GB (1024 or 1000)
@@ -904,7 +957,11 @@ class Device:
                 mem_wr_cycles  = op.mem_wr_cycles
                 matrix_cycles  = op.compute_cycles if op.uses_compute_pipe == 'matrix' else 0
                 vector_cycles  = op.compute_cycles if op.uses_compute_pipe == 'vector' else 0
+                matrix_util_factor = _util_factor(op, self.DG_COMPUTE_UTIL_CONSTANT)
+                vector_util_factor = matrix_util_factor
             else:
+                matrix_util_factor = _util_factor(op, self.DG_COMPUTE_UTIL_CONSTANT, '_fused_matrix_util_factor')
+                vector_util_factor = _util_factor(op, self.DG_COMPUTE_UTIL_CONSTANT, '_fused_vector_util_factor')
                 compute_cycles = op.fused_op_cycles['compute_cycles']
                 mem_rd_cycles  = op.fused_op_cycles['mem_rd_cycles']
                 mem_wr_cycles  = op.fused_op_cycles['mem_wr_cycles']
@@ -965,6 +1022,9 @@ class Device:
                 )
                 matrix_cycles = int(math.ceil(matrix_pipe_util * ideal_cycles / self.DG_COMPUTE_UTIL_CONSTANT))
                 vector_cycles = int(math.ceil(vector_pipe_util * ideal_cycles / self.DG_COMPUTE_UTIL_CONSTANT))
+                # matrix/vector cycles were scaled up from the measured util by the flat constant just above
+                matrix_util_factor = self.DG_COMPUTE_UTIL_CONSTANT
+                vector_util_factor = self.DG_COMPUTE_UTIL_CONSTANT
                 mem_rd_cycles = 0
                 mem_wr_cycles = 0
                 op.mem_rd_cycles_fractional = 0.0
@@ -976,8 +1036,8 @@ class Device:
                 if master_stats.mem_util is not None:
                     mem_util = self._profiler_pct_to_exec_fraction(master_stats.mem_util)
             else:
-                matrix_pipe_util = matrix_cycles / ideal_cycles * self.DG_COMPUTE_UTIL_CONSTANT
-                vector_pipe_util = vector_cycles / ideal_cycles * self.DG_COMPUTE_UTIL_CONSTANT
+                matrix_pipe_util = matrix_cycles / ideal_cycles * matrix_util_factor
+                vector_pipe_util = vector_cycles / ideal_cycles * vector_util_factor
                 mem_rd_util      = mem_rd_cycles / ideal_cycles * self.DG_MEMORY_UTIL_CONSTANT
                 mem_wr_util      = mem_wr_cycles / ideal_cycles * self.DG_MEMORY_UTIL_CONSTANT
 
@@ -1016,6 +1076,9 @@ class Device:
             else:
                 rsrc_bnck = 'MEM'
 
+            # read back by the graph-level pipe utilizations below
+            op._exec_matrix_util_factor = matrix_util_factor
+            op._exec_vector_util_factor = vector_util_factor
             op.exec_stats = {
                     'ramp_penalty'     : ramp_penalty,
                     'rsrc_bnck'        : rsrc_bnck,
@@ -1126,8 +1189,19 @@ class Device:
         tot_mem_rd_cycles = math.ceil(tot_mem_rd_cycles_fractional)
         tot_mem_wr_cycles = math.ceil(tot_mem_wr_cycles_fractional)
 
-        tot_matrix_pipe_util  = tot_matrix_cycles / tot_ideal_cycles * self.DG_COMPUTE_UTIL_CONSTANT
-        tot_vector_pipe_util  = tot_vector_cycles / tot_ideal_cycles * self.DG_COMPUTE_UTIL_CONSTANT
+        # Each op's pipe cycles convert to peak-equivalent cycles by its own factor (see execute_op).
+        # When every op used the flat constant this is the original expression, bit for bit.
+        live_ops = [op for op in (wlgraph.get_op(n) for n in graph_ordered_nodes)
+                    if not op.removed_in_optimization and not op.fused_in_optimization]
+
+        def _tot_pipe_util(pipe: str, tot_cycles: int) -> float:
+            factors = [_util_factor(op, self.DG_COMPUTE_UTIL_CONSTANT, f'_exec_{pipe}_util_factor') for op in live_ops]
+            if all(f == self.DG_COMPUTE_UTIL_CONSTANT for f in factors):
+                return tot_cycles / tot_ideal_cycles * self.DG_COMPUTE_UTIL_CONSTANT
+            return sum(c * f for c, f in zip(op_stat_iter(f'{pipe}_cycles', repeat=True), factors)) / tot_ideal_cycles
+
+        tot_matrix_pipe_util  = _tot_pipe_util('matrix', tot_matrix_cycles)
+        tot_vector_pipe_util  = _tot_pipe_util('vector', tot_vector_cycles)
         tot_mem_rd_util       = tot_mem_rd_cycles / tot_ideal_cycles * self.DG_MEMORY_UTIL_CONSTANT
         tot_mem_wr_util       = tot_mem_wr_cycles / tot_ideal_cycles * self.DG_MEMORY_UTIL_CONSTANT
 

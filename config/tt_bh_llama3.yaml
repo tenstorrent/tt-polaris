@@ -27,6 +27,9 @@ ipblocks:
             -   {name: sub, tpt: { int8: 2048, bf16: 512, fp16: 512, fp8: 2048,}}
             -   {name: mul, tpt: { int8: 2048, bf16: 512, fp16: 512, fp8: 2048,}}
             -   {name: mac, tpt: { int8: 2048, bf16: 512, fp16: 512, fp8: 2048,}}
+            # Matmul MACs at LoFi for any data format (one MVMUL = 8x16x16 per cycle); math fidelity divides it.
+            # The bf16/fp16 'mac' entries above are this rate at HiFi4. See ComputePipeModel.macs_per_cycle_lofi.
+            macs_per_cycle_lofi: 2048
         -   name: vector
             num_units   : 1
             freq_MHz    : 1000
