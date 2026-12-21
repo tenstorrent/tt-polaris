@@ -11,6 +11,7 @@ from loguru import logger
 
 from ttsim.utils.types import get_bpe, get_sim_dtype
 from ttsim.utils.lfc import resolve_lfc_path
+from ttsim.back import active_cores
 from tools.perf_lookup.lookup_operator_perf import resolve_operator_lookup_core_count
 
 LOG     = logger
@@ -296,9 +297,18 @@ class Device:
         if TYPE_CHECKING:
             assert op.perf_stats is not None, f"SimOp {op.name} has no perf_stats set, cannot execute"
 
+        # Ops whose cores tt-metal's program factory picks (TopK) compute on fewer cores than the
+        # grid (ttsim/back/active_cores.py); every other op keeps the whole grid.
+        alloc = active_cores.allocate(op, self.simconfig_obj)
+        instrs = op.perf_stats['instrs'] if alloc is None else alloc.instrs
+        # Record what this device charges, beside (not in) perf_stats: the descriptor stays
+        # device-neutral, so a graph reused on another device starts from the same instructions.
+        op.exec_instrs = instrs
+        core_share = 1.0 if alloc is None else alloc.cores / self.simconfig_obj.compute_units()
+
         #find compute cycles
         op.compute_cycles = 0
-        for instr,instr_count in op.perf_stats['instrs'].items():
+        for instr,instr_count in instrs.items():
             # Enhanced error handling to provide context when instruction lookup fails
             # (e.g., when an operation needs an instruction not in its primary pipe)
             try:
@@ -309,7 +319,7 @@ class Device:
                     f"instruction='{instr}', pipe='{op.uses_compute_pipe}', precision='{op.precision}'. "
                     f"Original error: {e}"
                 ) from e
-            real_ipc = peak_ipc * self.DG_COMPUTE_UTIL_CONSTANT
+            real_ipc = peak_ipc * core_share * self.DG_COMPUTE_UTIL_CONSTANT
             op.compute_cycles += math.ceil(instr_count / real_ipc)
 
         # Find memory cycles.
