@@ -229,6 +229,31 @@ workloads:
       # batch-1 32-layer 260703 capture (seq_len=1024).
       llama3_8b_dualmode_decode_b1: { bs: 1, model_name: llama3-8B, max_seq_len: 1024 }
 
+  # Qwen3.5-9B dual-mode (tt-metal models/demos/blackhole/qwen36, single P150). Analytical only until a P150
+  # capture exists. Set QWEN36_GDN_FUSED_PREFILL=1 for the opt-in fused Gated DeltaNet prefill.
+  - api: TTNN
+    name: qwen35_dualmode_prefill
+    basedir: workloads/ttnn/qwen35_dualmode
+    module : run_qwen35_dualmode_prefill@test_qwen35_prefill.py
+    instances:
+      qwen35_9b_dualmode_prefill_128: { bs: 1, seq_len: 128, max_seq_len: 4096 }
+      qwen35_9b_dualmode_prefill_2048: { bs: 1, seq_len: 2048, max_seq_len: 4096 }
+
+  - api: TTNN
+    name: qwen35_dualmode_decode
+    basedir: workloads/ttnn/qwen35_dualmode
+    module : run_qwen35_dualmode_decode@test_qwen35_decode.py
+    instances:
+      qwen35_9b_dualmode_decode: { bs: 1, cur_pos: 128, max_seq_len: 4096 }
+
+  - api: TTNN
+    name: qwen35_dualmode_vision
+    basedir: workloads/ttnn/qwen35_dualmode
+    module : run_qwen35_dualmode_vision@test_qwen35_vision.py
+    instances:
+      # One 512x512 image at patch 16: 1024 patches padded to 2048; 27 blocks + patch merger.
+      qwen35_9b_dualmode_vision_512px: { bs: 1, image_patches: 1024, n_layers: 27 }
+
   - api: TTNN
     name: mistral_decode
     basedir: workloads/ttnn/mistral
