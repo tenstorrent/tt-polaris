@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: (C) 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import numpy as np
 
 import ttsim.utils.common as common
+from ttsim.utils.math_fidelity import FidelityInputs
 
 from .desc.registry import get_opdesc_registry
 from .tensor import SimTensor
@@ -53,6 +54,10 @@ class SimOp:
         self.fused_op_cycles         = None
         self.exec_stats              = None
         self._kw_args_defaults       = {}
+        # What the op's math fidelity depends on apart from the device arch (TTNN shim matmul, conv and
+        # SDPA; ttsim/utils/math_fidelity.py), kept off attrs, which key the operator LUT. The backend
+        # resolves the fidelity from it and its own arch (ttsim/back/math_fidelity.py).
+        self.fidelity_inputs: Optional[FidelityInputs] = None
 
     def __str__(self):
         s  = f"SimOp({self.name}) optype={self.optype}, cls={self.opclass_str}, "

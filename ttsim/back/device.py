@@ -11,6 +11,7 @@ from loguru import logger
 
 from ttsim.utils.types import get_bpe, get_sim_dtype
 from ttsim.utils.lfc import resolve_lfc_path
+from ttsim.back import math_fidelity
 from tools.perf_lookup.lookup_operator_perf import resolve_operator_lookup_core_count
 
 LOG     = logger
@@ -296,13 +297,28 @@ class Device:
         if TYPE_CHECKING:
             assert op.perf_stats is not None, f"SimOp {op.name} has no perf_stats set, cannot execute"
 
-        #find compute cycles
+        # Find compute cycles.
+        # Every instruction runs at peak * DG_COMPUTE_UTIL_CONSTANT. Matmul, conv and SDPA MACs (MVMULs)
+        # repeat once per math fidelity pass: LoFi costs exactly what it always did, HiFi2/HiFi3/HiFi4
+        # charge the MACs 2x/3x/4x. The fidelity is resolved with this device's arch, since tt-metal's
+        # default depends on it; only Wormhole and Blackhole are modelled, and any other arch keeps the
+        # existing cost. See ttsim/back/math_fidelity.py.
+        instrs = math_fidelity.fidelity_instr_counts(op, op.perf_stats['instrs'], self.devname)
+        # Those MACs run at the matrix pipe's LoFi rate, the same for every data format, when the arch
+        # declares it (macs_per_cycle_lofi); the per-precision bf16/fp16 'mac' rate already prices in HiFi4.
+        lofi_mac_ipc: Optional[float] = None
+        if math_fidelity.uses_lofi_mac_rate(op, self.devname):
+            rate_fn = getattr(self.simconfig_obj, 'lofi_mac_ipc', None)
+            rate = rate_fn(op.uses_compute_pipe) if callable(rate_fn) else None
+            if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0:
+                lofi_mac_ipc = float(rate)
         op.compute_cycles = 0
-        for instr,instr_count in op.perf_stats['instrs'].items():
+        for instr,instr_count in instrs.items():
             # Enhanced error handling to provide context when instruction lookup fails
             # (e.g., when an operation needs an instruction not in its primary pipe)
             try:
-                peak_ipc = self.simconfig_obj.peak_ipc(op.uses_compute_pipe, instr, op.precision)
+                peak_ipc = (lofi_mac_ipc if instr == 'mac' and lofi_mac_ipc is not None
+                            else self.simconfig_obj.peak_ipc(op.uses_compute_pipe, instr, op.precision))
             except AssertionError as e:
                 raise AssertionError(
                     f"Failed to get peak IPC for operation '{op.name}' (optype={op.optype}): "

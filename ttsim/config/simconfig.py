@@ -5,10 +5,10 @@ import os
 import re
 from collections import Counter
 from math import isclose
-from typing import TYPE_CHECKING, Any, List, Optional, Type, Union
+from typing import TYPE_CHECKING, Annotated, Any, List, Optional, Type, Union
 
 from loguru import logger
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ttsim.utils.common import convert_units
 
@@ -295,6 +295,11 @@ class ComputePipeModel(BaseModel, extra='forbid'):
     freq_MHz: float
     systolic_depth: Optional[int] = 1
     instructions: List[ComputeInsnModel]
+    #: Matmul MACs per cycle per unit at LoFi, for every data format. On Tensix one MVMUL multiplies 8x16 by
+    #: 16x16 (2048 MACs) per cycle; the data format changes the bytes moved, not that rate (tt-llk
+    #: llk_math_matmul.h: the MVMUL sequence depends on tile shape and fidelity only). Math fidelity divides
+    #: it (ttsim/back/math_fidelity.py). When unset, matmul MACs use the per-precision 'mac' rate.
+    macs_per_cycle_lofi: Optional[Annotated[int, Field(gt=0, strict=True)]] = None
 
     def get_insn(self, instr: str) -> ComputeInsnModel:
         matches = [insn for insn in self.instructions if insn.name == instr]
@@ -349,6 +354,15 @@ class ComputePipeModel(BaseModel, extra='forbid'):
         if TYPE_CHECKING:
             assert self.systolic_depth is not None
         return ipc * self.systolic_depth * self.num_units
+
+    def lofi_mac_ipc(self) -> Optional[float]:
+        """Matmul MACs per cycle across the pipe's units at LoFi, or None when the pipe declares no
+        format-independent rate."""
+        if self.macs_per_cycle_lofi is None:
+            return None
+        if TYPE_CHECKING:
+            assert self.systolic_depth is not None
+        return float(self.macs_per_cycle_lofi * self.systolic_depth * self.num_units)
 
     def peak_flops(self, instr: str, prec: str, /, units:str='TFLOPS', mul_factor:int=1) -> float:
         mflops = self.peak_ipc(instr, prec) * mul_factor * self.frequency(units="MHZ")
@@ -538,6 +552,16 @@ class PackageInstanceModel(BaseModel, extra='forbid'):
         return matching[0]
 
     # Compute group interfaces
+    def lofi_mac_ipc(self, pipe: str) -> Optional[float]:
+        """Matmul MACs per cycle across the device at LoFi (the pipe's ``macs_per_cycle_lofi`` x
+        compute_units()), or None when the pipe declares no format-independent rate."""
+        compute_group = self.get_ipgroup(iptype='compute')
+        if TYPE_CHECKING:
+            assert compute_group.ipobj is not None
+            assert isinstance(compute_group.ipobj, ComputeBlockModel)
+        ipc = compute_group.ipobj.get_pipe(pipe).lofi_mac_ipc()
+        return None if ipc is None else self.compute_units() * ipc
+
     def set_frequency(self, newfreq, units="MHZ"):
         compute_group = self.get_ipgroup(iptype='compute')
         if TYPE_CHECKING:

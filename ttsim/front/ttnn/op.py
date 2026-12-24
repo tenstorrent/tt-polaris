@@ -37,6 +37,8 @@ from typing import Any, Optional, Sequence, Union
 from .buffer import BufferType, ShardOrientation, TensorMemoryLayout
 from .memory import MemoryConfig
 from .tensor import DataType, Layout, Tensor, generate_new_op_name, require_ttnn_tensor, zeros
+from .fidelity import record_fidelity_inputs
+from ttsim.utils.math_fidelity import CONV_1X1
 from .types import TILE_HEIGHT, TILE_WIDTH
 
 
@@ -151,6 +153,11 @@ def single_output_immediate_op(optype, /, preprocess=None):
 
     def _impl(*args, **kwargs):
 
+        # Taken before preprocess: conv2d_pp rebuilds the kwargs and drops the config. Read for the
+        # op's math fidelity below; kept off attrs, which key the operator LUT.
+        call_kwargs = dict(kwargs)
+        compute_kernel_config = kwargs.get("compute_kernel_config") or kwargs.get("compute_config")
+        fidelity_kernel = CONV_1X1 if (preprocess is conv2d_pp and optype == "MatMul") else None
         if preprocess:
             args, kwargs = preprocess(args, kwargs)
 
@@ -244,6 +251,8 @@ def single_output_immediate_op(optype, /, preprocess=None):
             C._ttnn_dtype = out_dt
 
         opobj = SimOp(opinfo)
+        record_fidelity_inputs(opobj, optype, config=compute_kernel_config, call_kwargs=call_kwargs,
+                               tensors=tensor_args, kernel=fidelity_kernel)
         opobj.get_perf_counts(new_args, [C])
         if optype in STORAGE_KEEPING_OPTYPES:
             # Shape inference (set_shape) recomputes the padded shape from the logical shape and layout;
@@ -901,7 +910,7 @@ class transformer:
         # drops it from the recorded attrs rather than fabricating a 0.0 (which is not
         # a valid SDPA scale and would pollute attrs / LUT keys vs an omitted attribute).
         return _sdpa(q, k, v, memory_config=memory_config, is_causal=bool(is_causal),
-                     scale=scale)
+                     scale=scale, compute_kernel_config=compute_kernel_config)
 
     @staticmethod
     def scaled_dot_product_attention_decode(q, k, v, *, cur_pos_tensor=None, scale=None,
@@ -911,6 +920,7 @@ class transformer:
         """Decode SDPA (non-paged); output = q shape."""
         from .ttnn_shim import scaled_dot_product_attention_op as _sdpa
         return _sdpa(q, k, v, cur_pos_tensor, memory_config=memory_config, scale=scale,
+                     compute_kernel_config=compute_kernel_config,
                      **_sdpa_decode_attrs(cur_pos_tensor, None, sliding_window_size, program_config,
                                           compute_kernel_config))
 
@@ -924,6 +934,7 @@ class transformer:
         from .ttnn_shim import scaled_dot_product_attention_op as _sdpa
         return _sdpa(q, k, v, cur_pos_tensor, page_table_tensor,
                      memory_config=memory_config, scale=scale,
+                     compute_kernel_config=compute_kernel_config,
                      **_sdpa_decode_attrs(cur_pos_tensor, page_table_tensor, sliding_window_size,
                                           program_config, compute_kernel_config))
 
@@ -2681,6 +2692,7 @@ def linear(*args, **kwargs):
         _propagate_ttnn_dtype([A], [C])
 
     opobj = SimOp(opinfo)
+    record_fidelity_inputs(opobj, 'MatMul', config=ckc, call_kwargs=kwargs, tensors=[A, B])
     opobj.get_perf_counts(input_tensors, [C])
     opobj.update_tensor_counts(input_tensors, [C])
 

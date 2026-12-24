@@ -26,6 +26,7 @@ from .tensor import DataType, Layout, Shape
 from .types import TILE_HEIGHT, TILE_WIDTH, TILE_HW
 from .tensor import Tensor
 from .op import _propagate_ttnn_dtype, generate_new_op_name, reshape as ttnn_reshape_simop
+from .fidelity import record_fidelity_inputs
 from ttsim.utils.shim_gates import to_memory_config_reshard_enabled
 
 from .memory import MemoryConfig
@@ -3514,7 +3515,7 @@ def nlp_concat_heads_decode_op(input_tensor, num_heads=None, memory_config=None,
 
 
 def scaled_dot_product_attention_op(q, k, v, *extra_inputs, memory_config=None,
-                                    element_size=2, **attrs):
+                                    element_size=2, compute_kernel_config=None, **attrs):
     """ScaledDotProductAttention: prefill (q,k,v) or decode/paged (q, k_cache, v_cache, ...).
 
     Output shape always equals q. Extra positional tensor inputs (cur_pos,
@@ -3547,6 +3548,8 @@ def scaled_dot_product_attention_op(q, k, v, *extra_inputs, memory_config=None,
         'attrs': op_attrs,
     }
     opobj = SimOp(opinfo)
+    record_fidelity_inputs(opobj, 'ScaledDotProductAttention', config=compute_kernel_config, call_kwargs={},
+                           tensors=[q, k, v])
     _run_perf_counts(opobj, in_tensors, [out_tensor], dtype_sources=[([q], [out_tensor])])
     # SDPA materializes a fresh output; on HW it is DRAM-interleaved (it does NOT preserve the
     # sharded q layout — cf. tt_transformers attention.py decode: sdpa-decode output is DRAM-
