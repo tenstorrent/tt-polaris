@@ -1,39 +1,46 @@
 # SPDX-FileCopyrightText: (C) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Analytical compute cost follows math fidelity (ttsim/back/math_fidelity.py, Device.execute_op).
+"""Analytical compute cost follows math fidelity for matmul work (ttsim/back/math_fidelity.py,
+Device.execute_op).
 
-Every instruction keeps its existing rate (peak * DG_COMPUTE_UTIL_CONSTANT). The part of an op that is
-fidelity-sensitive FPU work (matmul MACs, eltwise multiplies, SUM reductions) is charged once per pass, so
-LoFi costs exactly what it always did and HiFi2/HiFi3/HiFi4 charge that work 2x/3x/4x. Which fidelity a
-TTNN op runs at follows tt-metal's own rules for that op, resolved by the shim when it builds the op.
+Every instruction keeps its existing rate (peak * DG_COMPUTE_UTIL_CONSTANT). Matmul, conv and SDPA MACs
+(MVMULs) are charged once per FPU pass, so LoFi costs exactly what it always did and HiFi2/HiFi3/HiFi4
+charge the MACs 2x/3x/4x. Which fidelity a TTNN op runs at follows tt-metal's rules for that op: the shim
+records the arch-independent inputs when it builds the op, and the backend resolves them with its arch.
+Only Wormhole and Blackhole are costed by fidelity; every other arch keeps exactly its existing cost.
+Tests run on a Blackhole device unless they say otherwise.
 """
 
 import math
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
 import ttsim.front.ttnn as ttnn
-from ttsim.back.device import Device, _group_util_factor
-from ttsim.back.math_fidelity import (CONV_1X1, RMS_NORM, fidelity_name, op_math_fidelity,
-                                      op_math_fidelity_phases, ttnn_op_fidelity)
+from ttsim.back.device import Device
+from ttsim.back.math_fidelity import op_math_fidelity, op_math_fidelity_phases
 from ttsim.config import get_arspec_from_yaml
 from ttsim.front.ttnn.config import WormholeComputeKernelConfig
 from ttsim.front.ttnn.device import close_device, open_device, set_default_device
 from ttsim.front.ttnn.op import MathFidelity
 from ttsim.front.ttnn.tensor import DataType, Layout, Tensor
+from ttsim.utils.math_fidelity import (CONV_1X1, FidelityInputs, caller_fidelity, fidelity_arch, fidelity_name,
+                                       ttnn_op_fidelity)
 
 FLAT = Device.DG_COMPUTE_UTIL_CONSTANT
-WH, BH = 'WORMHOLE_B0', 'BLACKHOLE'
+WH, BH = 'Wormhole', 'Blackhole'        # the backend's arch package names (SimConfig.devname)
+#: Archs with no fidelity modelled: other packages, future ones, front-end names, near misses, none at all.
+OTHER_ARCHS = ['Grendel', 'TestArch', 'Quasar', 'WORMHOLE_B0', 'wormhole_b0', 'Blackhole2', '', None]
 
 
-class SoftmaxShardedMultiCoreProgramConfig:
-    """Stands in for tt-metal's sharded softmax program config, which the shim has no class for."""
+def _ckc(mf):
+    return WormholeComputeKernelConfig(math_fidelity=getattr(MathFidelity, mf))
 
 
-def _ckc(mf, fp32_dest_acc_en=False):
-    return WormholeComputeKernelConfig(math_fidelity=getattr(MathFidelity, mf), fp32_dest_acc_en=fp32_dest_acc_en)
+def _in(config=None, dtypes=('BFLOAT16', 'BFLOAT8_B'), **kw):
+    return FidelityInputs(config=config, dtypes=tuple(dtypes), **kw)
 
 
 class _IPGroup:
@@ -45,10 +52,10 @@ class _SimConfig:
     """Minimal sim config for Device.execute_op / get_exec_stats. ``peak_ipc`` is the per-device rate:
     a number, or a callable like PackageInstanceModel.peak_ipc."""
 
-    def __init__(self, peak_ipc=128.0, freq_mhz=1000):
+    def __init__(self, peak_ipc=128.0, freq_mhz=1000, devname=BH):
         self._peak_ipc = peak_ipc
         self._freq_mhz = freq_mhz
-        self.devname = 'TestArch'
+        self.devname = devname
         self.name = 'test_device'
         self.ipgroups = [_IPGroup('compute'), _IPGroup('memory')]
 
@@ -77,16 +84,18 @@ class _SimConfig:
         return self._peak_ipc(pipe, instr, precision) if callable(self._peak_ipc) else self._peak_ipc
 
 
-def _op(optype='MatMul', attrs=None, instrs=None, pipe='matrix', name='op1', ckc=None, precision='int8',
-        mf=None, kernel=None):
-    return SimpleNamespace(
-        name=name, optype=optype, attrs={} if attrs is None else attrs, compute_kernel_config=ckc,
-        math_fidelity=mf, fidelity_kernel=kernel,
+def _op(optype='MatMul', attrs=None, instrs=None, pipe='matrix', name='op1', precision='int8', inputs=None):
+    def fuse_op(head):
+        op.fused_in_optimization, op.fused_with_op = True, head
+    op = SimpleNamespace(
+        name=name, optype=optype, attrs={} if attrs is None else attrs, fidelity_inputs=inputs,
         uses_compute_pipe=pipe, precision=precision, removed_in_optimization=False,
         fused_in_optimization=False, fused_with_op=None, fused_op_cycles=None, repeat_count=1, exec_stats={},
         perf_stats={'instrs': instrs or {'mac': 128 * 6000}, 'inBytes': 64, 'outBytes': 64,
                     'inParamCount': 0, 'inActCount': 0, 'outActCount': 0},
+        fuse_op=fuse_op,
     )
+    return op
 
 
 def _old(instr_count, peak_ipc=128.0):
@@ -94,8 +103,8 @@ def _old(instr_count, peak_ipc=128.0):
     return math.ceil(instr_count / (peak_ipc * FLAT))
 
 
-def _cycles(op, peak_ipc=128.0):
-    Device(_SimConfig(peak_ipc=peak_ipc)).execute_op(op)
+def _cycles(op, peak_ipc=128.0, devname=BH):
+    Device(_SimConfig(peak_ipc=peak_ipc, devname=devname)).execute_op(op)
     return op.compute_cycles
 
 
@@ -110,154 +119,176 @@ def test_fidelity_name(value, name):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('kw, phases', [
-    ({'ckc': _ckc('HiFi4')}, 4),                                          # SimOp field
-    ({'attrs': {'math_fidelity': 'HiFi2'}}, 2),                           # ttnn.linear / 1x1 conv attrs
-    ({'attrs': {'compute_kernel_config': _ckc('HiFi4')}}, 4),             # ttnn.matmul kwargs as attrs
-    ({'ckc': _ckc('HiFi2'), 'attrs': {'math_fidelity': 'HiFi4'}}, 2),     # the SimOp field wins
-    ({}, 1),                                                              # none recorded: LoFi
-    ({'attrs': {'math_fidelity': 'N/A'}}, 1),                             # the LUT's placeholder: LoFi
-    ({'mf': 'hifi3', 'ckc': _ckc('HiFi4')}, 3),                           # the shim's resolution wins
+@pytest.mark.parametrize('optype, attrs, phases', [
+    ('MatMul', {'math_fidelity': 'HiFi2'}, 2),                            # ttnn.linear / 1x1 conv attrs
+    ('Gemm', {'compute_kernel_config': _ckc('HiFi4')}, 4),                # ttnn.matmul kwargs as attrs
+    ('Conv', {'math_fidelity': 'HiFi3', 'compute_kernel_config': _ckc('HiFi4')}, 3),
+    ('MatMul', {}, 1),                                                    # none recorded: LoFi
+    ('MatMul', {'math_fidelity': 'N/A'}, 1),                              # the LUT's placeholder: LoFi
+    ('ScaledDotProductAttention', {'math_fidelity': 'HiFi4'}, 1),         # SDPA outside the shim: unchanged
 ])
-def test_matmul_fidelity_outside_the_shim(kw, phases):
-    assert op_math_fidelity_phases(_op('MatMul', **kw)) == phases
+def test_matmul_fidelity_outside_the_shim(optype, attrs, phases):
+    assert op_math_fidelity_phases(_op(optype, attrs), BH) == phases
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('optype', ['LayerNormalization', 'Softmax', 'Mul', 'Add', 'Untilize'])
-def test_other_ops_run_at_the_fidelity_the_shim_resolved_and_only_that(optype):
-    assert op_math_fidelity_phases(_op(optype, {'math_fidelity': 'HiFi4'}, ckc=_ckc('HiFi4'))) == 1
-    assert op_math_fidelity_phases(_op(optype, mf='hifi4')) == 4
+@pytest.mark.parametrize('optype', ['LayerNormalization', 'Softmax', 'Mul', 'Sum', 'Add', 'Untilize'])
+def test_other_ops_have_no_fidelity_modelled(optype):
+    # Their FPU fidelity passes are out of scope until their descriptors and rates model FPU work.
+    assert op_math_fidelity(_op(optype, {'math_fidelity': 'HiFi4'}, inputs=_in('hifi4')), BH) is None
+
+
+@pytest.mark.unit
+def test_shim_inputs_win_over_attrs():
+    op = _op('MatMul', {'math_fidelity': 'HiFi4'}, inputs=_in('hifi3'))
+    assert op_math_fidelity(op, BH) == 'hifi3'
 
 
 @pytest.mark.unit
 def test_an_object_that_answers_every_attribute_is_not_a_fidelity():
     # Regression: a unittest Mock never runs out of attributes; reading it must not recurse.
     from unittest.mock import Mock
-    assert op_math_fidelity_phases(_op('MatMul', ckc=Mock())) == 1
+    assert op_math_fidelity_phases(_op('MatMul', {'compute_kernel_config': Mock()}), BH) == 1
 
 
 @pytest.mark.unit
 def test_reading_fidelity_leaves_attrs_untouched():
     # attrs['math_fidelity'] is a LUT key field: costing must never add or rewrite it.
-    op = _op('MatMul', {'compute_kernel_config': _ckc('HiFi2')}, ckc=_ckc('HiFi2'))
+    op = _op('MatMul', {'compute_kernel_config': _ckc('HiFi2')}, inputs=_in('hifi2'))
     _cycles(op)
     assert 'math_fidelity' not in op.attrs
-
-
-# ---- tt-metal's per-op fidelity rules --------------------------------------------------------------
-@pytest.mark.unit
-@pytest.mark.parametrize('arch, dtypes, kw, expected', [
-    (BH, ['BFLOAT16', 'BFLOAT8_B'], {}, 'hifi2'),                         # no program config, grid, block pair
-    (BH, ['BFLOAT16', 'BFLOAT8_B'], {'program_config': object()}, 'lofi'),
-    (BH, ['BFLOAT16', 'BFLOAT8_B'], {'core_grid': (8, 8)}, 'lofi'),
-    (BH, ['BFLOAT8_B', 'BFLOAT4_B'], {}, 'lofi'),                         # both block-float
-    (WH, ['FLOAT32', 'FLOAT32'], {}, 'hifi3'),                            # fp32 pair: HiFi3 on WH
-    (BH, ['FLOAT32', 'FLOAT32'], {}, 'hifi4'),
-    (BH, ['BFLOAT16', 'BFLOAT8_B'], {'config': _ckc('HiFi4'), 'program_config': object()}, 'hifi4'),
-])
-def test_matmul_rule(arch, dtypes, kw, expected):
-    assert ttnn_op_fidelity('MatMul', arch=arch, dtypes=dtypes, **kw) == expected
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize('optype, arch, dtypes, kw, expected', [
-    ('Conv', BH, ['BFLOAT16', 'BFLOAT8_B'], {}, 'hifi4'),
-    ('Conv', WH, ['FLOAT32', 'FLOAT32'], {}, 'hifi3'),
-    ('ConvTranspose', BH, ['BFLOAT16', 'BFLOAT8_B'], {}, 'hifi4'),
-    ('MatMul', BH, ['BFLOAT16', 'BFLOAT8_B'], {'kernel': CONV_1X1}, 'hifi4'),   # 1x1 conv: conv's default
-    ('Conv', BH, ['BFLOAT16', 'BFLOAT8_B'], {'config': _ckc('LoFi')}, 'lofi'),
-])
-def test_conv_rule(optype, arch, dtypes, kw, expected):
-    assert ttnn_op_fidelity(optype, arch=arch, dtypes=dtypes, **kw) == expected
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize('optype, dtypes, fast, expected', [
-    ('Mul', ['BFLOAT16', 'BFLOAT16'], None, None),          # SFPU multiply: no fidelity passes
-    ('Mul', ['BFLOAT16', 'BFLOAT8_B'], None, 'hifi4'),      # a block-float operand forces the FPU
-    ('Mul', ['BFLOAT8_B'], False, 'hifi4'),                 # ... even against fast=False (tensor * scalar)
-    ('Mul', ['BFLOAT16', 'BFLOAT16'], True, 'hifi4'),
-    ('Mul', ['FLOAT32', 'FLOAT32'], True, None),
-    ('Div', ['BFLOAT16', 'BFLOAT8_B'], None, None),
-    ('Div', ['BFLOAT16', 'BFLOAT16'], True, 'hifi4'),
-    ('Div', ['FLOAT32', 'FLOAT32'], True, None),
-    ('Add', ['BFLOAT8_B', 'BFLOAT8_B'], True, None),        # add never makes fidelity passes
-])
-def test_binary_rule(optype, dtypes, fast, expected):
-    # binary_ng ignores any caller fidelity: always HiFi4 on its FPU path
-    got = ttnn_op_fidelity(optype, arch=BH, dtypes=dtypes, fast_and_approximate_mode=fast, config=_ckc('LoFi'))
-    assert got == expected
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize('optype, arch, kw, expected', [
-    ('LayerNormalization', WH, {}, 'hifi3'),
-    ('LayerNormalization', BH, {}, 'hifi4'),
-    ('LayerNormalization', WH, {'kernel': RMS_NORM}, 'hifi4'),
-    ('LayerNormalization', WH, {'config': _ckc('HiFi2')}, 'hifi2'),
-    ('Softmax', WH, {}, 'hifi3'),
-    ('Softmax', BH, {}, 'hifi4'),
-    ('Softmax', WH, {'program_config': SoftmaxShardedMultiCoreProgramConfig()}, 'hifi4'),
-    ('Sum', WH, {}, 'hifi3'),
-    ('Mean', BH, {}, 'hifi4'),
-    ('Sum', WH, {'reduces_hw': False}, None),               # N/C reduction: add_tiles, not reduce_tile
-    ('Sum', WH, {'dtypes': ['FLOAT32']}, None),             # fp32 reduces on the SFPU
-    ('GlobalAveragePool', WH, {}, 'hifi3'),
-    ('AveragePool', WH, {'kernel_hw': 9, 'channels': 64}, 'hifi4'),
-    ('AveragePool', WH, {'kernel_hw': 49, 'channels': 64}, 'hifi3'),   # large kernel on WH
-    ('AveragePool', BH, {'kernel_hw': 49, 'channels': 64}, 'hifi4'),
-    ('BatchNormalization', WH, {}, None),                   # fp32 accumulation default: SFPU kernel
-    ('BatchNormalization', WH, {'config': _ckc('HiFi2', fp32_dest_acc_en=False)}, 'hifi2'),
-    ('BatchNormalization', WH, {'config': _ckc('HiFi2', fp32_dest_acc_en=True)}, None),
-    ('GridSample', BH, {}, 'hifi4'),
-    ('GridSample', BH, {'mode': 'nearest'}, None),
-    ('ScaledDotProductAttention', BH, {}, 'hifi2'),
-    ('ScaledDotProductAttention', BH, {'config': _ckc('HiFi4')}, 'hifi4'),
-    ('Exp', BH, {}, None),
-    ('Untilize', BH, {}, None),
-])
-def test_other_op_rules(optype, arch, kw, expected):
-    kw.setdefault('dtypes', ['BFLOAT16'])
-    assert ttnn_op_fidelity(optype, arch=arch, **kw) == expected
 
 
 @pytest.mark.unit
 def test_an_unreadable_fidelity_outside_the_shim_warns_and_runs_at_lofi(monkeypatch):
     # Capture at the module's logger: other tests may disable or re-sink loguru.
-    import ttsim.back.math_fidelity as mf
+    import ttsim.utils.math_fidelity as umf
     seen: list[str] = []
-    monkeypatch.setattr(mf, 'logger', SimpleNamespace(warning=seen.append))
-    monkeypatch.setattr(mf, '_warned', set())
-    assert op_math_fidelity(_op('MatMul', {'math_fidelity': 'HiFi5'})) == 'lofi'
-    assert op_math_fidelity(_op('MatMul', {'math_fidelity': 'HiFi5'})) == 'lofi'         # warned once
-    assert op_math_fidelity(_op('MatMul', {'math_fidelity': 'N/A'})) == 'lofi'           # placeholder: silent
+    monkeypatch.setattr(umf, 'logger', SimpleNamespace(warning=seen.append))
+    monkeypatch.setattr(umf, '_warned', set())
+    assert op_math_fidelity(_op('MatMul', {'math_fidelity': 'HiFi5'}), BH) == 'lofi'
+    assert op_math_fidelity(_op('MatMul', {'math_fidelity': 'HiFi5'}), BH) == 'lofi'      # warned once
+    assert op_math_fidelity(_op('MatMul', {'math_fidelity': 'N/A'}), BH) == 'lofi'        # placeholder: silent
     assert sum("unreadable value 'HiFi5'" in s for s in seen) == 1
     assert not any("'N/A'" in s for s in seen)
 
 
 @pytest.mark.unit
-def test_an_unreadable_config_falls_back_to_the_op_default():
-    assert ttnn_op_fidelity('MatMul', arch=BH, dtypes=['BFLOAT16', 'BFLOAT16'], config=object()) == 'hifi2'
+def test_an_unreadable_config_is_read_as_no_config(monkeypatch):
+    import ttsim.utils.math_fidelity as umf
+    seen: list[str] = []
+    monkeypatch.setattr(umf, 'logger', SimpleNamespace(warning=seen.append))
+    monkeypatch.setattr(umf, '_warned', set())
+    assert caller_fidelity(object(), 'MatMul') is None
+    assert caller_fidelity(_ckc('HiFi3'), 'MatMul') == 'hifi3'
+    assert caller_fidelity(None, 'MatMul') is None
+    assert len(seen) == 1
 
 
-# ---- the TTNN shim resolves it when building the op -----------------------------------------------
-@pytest.fixture(params=['blackhole', 'wormhole_b0'])
-def device(request):
-    dev = open_device()
-    dev.set_arch(request.param)
-    set_default_device(dev)
-    dev.compute_with_storage_grid_size(12, 10) if request.param == 'blackhole' else None
-    yield dev
-    close_device(dev)
+# ---- tt-metal's per-op fidelity rules --------------------------------------------------------------
+@pytest.mark.unit
+@pytest.mark.parametrize('arch, inputs, expected', [
+    (BH, _in(), 'hifi2'),                                                 # no program config, grid, block pair
+    (BH, _in(program_config=True), 'lofi'),
+    (BH, _in(core_grid=True), 'lofi'),
+    (BH, _in(dtypes=('BFLOAT8_B', 'BFLOAT4_B')), 'lofi'),                 # both block-float
+    (WH, _in(dtypes=('FLOAT32', 'FLOAT32')), 'hifi3'),                    # fp32 pair: HiFi3 on Wormhole
+    (BH, _in(dtypes=('FLOAT32', 'FLOAT32')), 'hifi4'),
+    (BH, _in('hifi4', program_config=True), 'hifi4'),                     # the caller's config wins
+])
+def test_matmul_rule(arch, inputs, expected):
+    assert ttnn_op_fidelity('MatMul', inputs, arch) == expected
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize('optype, arch, inputs, expected', [
+    ('Conv', BH, _in(), 'hifi4'),
+    ('Conv', WH, _in(), 'hifi4'),
+    ('Conv', WH, _in(dtypes=('FLOAT32', 'FLOAT32')), 'hifi3'),
+    ('Conv', BH, _in(dtypes=('FLOAT32', 'FLOAT32')), 'hifi4'),
+    ('ConvTranspose', BH, _in(), 'hifi4'),
+    ('MatMul', BH, _in(kernel=CONV_1X1), 'hifi4'),                        # 1x1 conv: conv's default
+    ('Conv', BH, _in('lofi'), 'lofi'),
+    ('ScaledDotProductAttention', BH, _in(), 'hifi2'),
+    ('ScaledDotProductAttention', WH, _in('hifi4'), 'hifi4'),
+    ('LayerNormalization', BH, _in(), None),                              # not modelled
+    ('Mul', BH, _in(), None),
+])
+def test_conv_and_sdpa_rules(optype, arch, inputs, expected):
+    assert ttnn_op_fidelity(optype, inputs, arch) == expected
+
+
+# ---- only Wormhole and Blackhole are modelled -----------------------------------------------------
+@pytest.mark.unit
+@pytest.mark.parametrize('arch', [WH, BH, 'wormhole', 'BLACKHOLE'])
+def test_wormhole_and_blackhole_are_matched_as_device_is_wormhole_does(arch):
+    assert op_math_fidelity_phases(_op('MatMul', inputs=_in('hifi4')), arch) == 4
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('arch', OTHER_ARCHS)
+def test_no_fidelity_on_any_other_arch_and_no_default_arch(arch):
+    # Not Wormhole by default, nor Blackhole: an arch the rules were not written for has none.
+    assert fidelity_arch(arch) is None
+    assert ttnn_op_fidelity('MatMul', _in('hifi4'), arch) is None
+    assert ttnn_op_fidelity('MatMul', _in(dtypes=('FLOAT32', 'FLOAT32')), arch) is None
+    assert op_math_fidelity(_op('MatMul', inputs=_in('hifi4')), arch) is None
+    assert op_math_fidelity(_op('Conv', {'math_fidelity': 'HiFi4'}), arch) is None   # outside the shim too
+
+
+class _LoFiRateSimConfig(_SimConfig):
+    """_SimConfig whose matrix pipe declares a LoFi MAC rate different from its per-precision rate."""
+
+    def __init__(self, devname):
+        super().__init__(peak_ipc=128.0, devname=devname)
+        self.lofi_mac_ipc = lambda pipe: 512.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('arch', OTHER_ARCHS)
+@pytest.mark.parametrize('optype', ['MatMul', 'Gemm', 'Conv', 'ConvTranspose', 'ScaledDotProductAttention'])
+def test_any_other_arch_keeps_the_existing_cost(arch, optype):
+    # HiFi4 asked for and a LoFi MAC rate declared: still the per-precision rate, one pass.
+    instrs = {'mac': 128 * 6000, 'add': 128 * 300}
+    op = _op(optype, {'math_fidelity': 'HiFi4'}, instrs=instrs, inputs=_in('hifi4'), precision='bf16')
+    Device(_LoFiRateSimConfig(arch)).execute_op(op)
+    assert op.compute_cycles == _old(128 * 6000) + _old(128 * 300)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('arch', [WH, BH])
+def test_wormhole_and_blackhole_use_the_declared_lofi_rate(arch):
+    op = _op('MatMul', instrs={'mac': 128 * 6000}, inputs=_in('hifi4'), precision='bf16')
+    Device(_LoFiRateSimConfig(arch)).execute_op(op)
+    assert op.compute_cycles == _old(4 * 128 * 6000, 512.0)
+
+
+@pytest.mark.unit
+def test_a_real_non_tt_arch_config_keeps_the_existing_cost():
+    pkg = get_arspec_from_yaml('config/all_archs.yaml')[1]['Q1_A1']
+    assert pkg.devname == 'Grendel'
+    n = 32 ** 3 * pkg.compute_units() * 300
+    for mf in ('lofi', 'hifi2', 'hifi4'):
+        op = _op('MatMul', {'math_fidelity': mf}, instrs={'mac': n}, inputs=_in(mf), precision='bf16')
+        assert _real_cycles(op, pkg) == _old(n, pkg.peak_ipc('matrix', 'mac', 'bf16'))
+
+
+# ---- the TTNN shim records the inputs when building the op ----------------------------------------
 @pytest.fixture
 def bh_device():
     dev = open_device()
     dev.set_arch('blackhole')
     set_default_device(dev)
     dev.compute_with_storage_grid_size(12, 10)
+    yield dev
+    close_device(dev)
+
+
+@pytest.fixture
+def default_device():
+    """A TTNN device whose arch the workload never set (Wormhole by default), as polaris.py opens it."""
+    dev = open_device()
+    set_default_device(dev)
     yield dev
     close_device(dev)
 
@@ -287,7 +318,7 @@ def test_conv2d_fidelity_survives_its_preprocessor(bh_device, kernel, padding, o
                 conv_config=ttnn.Conv2dConfig(weights_dtype=DataType.BFLOAT8_B, shard_layout=no_shard),
                 compute_config=_ckc(config) if config else None)
     (op,) = _new_ops(bh_device, before, optype)
-    assert op_math_fidelity(op) == expected
+    assert op_math_fidelity(op, BH) == expected
     if optype == 'Conv':
         assert 'math_fidelity' not in op.attrs and 'compute_config' not in op.attrs   # LUT key unchanged
 
@@ -301,44 +332,29 @@ def test_matmul_and_linear(bh_device):
     ttnn.linear(a, w, compute_kernel_config=_ckc('HiFi3'))
     ttnn.matmul(a, w)                                   # tt-metal default: HiFi2
     ttnn.matmul(a, w, core_grid=ttnn.CoreGrid(y=4, x=4))  # with a core grid: LoFi
-    got = [op_math_fidelity(o) for o in _new_ops(bh_device, before, 'MatMul')]
+    got = [op_math_fidelity(o, BH) for o in _new_ops(bh_device, before, 'MatMul')]
     assert got == ['hifi4', 'hifi3', 'hifi2', 'lofi']
 
 
 @pytest.mark.unit
-def test_multiply_runs_on_the_fpu_only_with_a_block_float_operand(bh_device):
-    a, b = _tt(bh_device, [1, 1, 32, 64]), _tt(bh_device, [1, 1, 32, 64])
-    q = _tt(bh_device, [1, 1, 32, 64], DataType.BFLOAT8_B)
+def test_sdpa(bh_device):
+    q, k, v = (_tt(bh_device, [1, 8, 128, 64]) for _ in range(3))
     before = len(bh_device.ops)
-    ttnn.multiply(a, b)
-    ttnn.multiply(a, q)
-    assert [o.math_fidelity for o in _new_ops(bh_device, before, 'Mul')] == [None, 'hifi4']
-
-
-@pytest.mark.unit
-def test_layer_norm_and_rms_norm(device):
-    x, g = _tt(device, [1, 1, 32, 256]), _tt(device, [1, 1, 1, 256])
-    before = len(device.ops)
-    ttnn.layer_norm(x, weight=g)
-    ttnn.rms_norm(x, weight_tensor=g)
-    ln, rms = _new_ops(device, before, 'LayerNormalization')
-    wh = device.architecture.name == WH
-    assert (ln.math_fidelity, rms.math_fidelity) == ('hifi3' if wh else 'hifi4', 'hifi4')
-    assert (ln.fidelity_kernel, rms.fidelity_kernel) == (None, RMS_NORM)
-    assert '_fidelity_kernel' not in rms.attrs
-
-
-@pytest.mark.unit
-def test_softmax_and_sdpa(device):
-    x = _tt(device, [1, 1, 32, 256])
-    q, k, v = (_tt(device, [1, 8, 128, 64]) for _ in range(3))
-    before = len(device.ops)
-    ttnn.softmax(x, dim=-1)
     ttnn.transformer.scaled_dot_product_attention(q, k, v)
     ttnn.transformer.scaled_dot_product_attention(q, k, v, compute_kernel_config=_ckc('HiFi4'))
-    (sm,) = _new_ops(device, before, 'Softmax')
-    assert sm.math_fidelity == ('hifi3' if device.architecture.name == WH else 'hifi4')
-    assert [o.math_fidelity for o in _new_ops(device, before, 'ScaledDotProductAttention')] == ['hifi2', 'hifi4']
+    got = [op_math_fidelity(o, BH) for o in _new_ops(bh_device, before, 'ScaledDotProductAttention')]
+    assert got == ['hifi2', 'hifi4']
+
+
+@pytest.mark.unit
+def test_other_ops_record_nothing(bh_device):
+    x, g = _tt(bh_device, [1, 1, 32, 256]), _tt(bh_device, [1, 1, 1, 256])
+    q = _tt(bh_device, [1, 1, 32, 256], DataType.BFLOAT8_B)
+    before = len(bh_device.ops)
+    ttnn.layer_norm(x, weight=g)
+    ttnn.softmax(x, dim=-1)
+    ttnn.multiply(x, q)
+    assert all(o.fidelity_inputs is None for o in list(bh_device.ops.values())[before:])
 
 
 @pytest.mark.unit
@@ -350,66 +366,58 @@ def test_fidelity_is_fixed_when_the_op_is_built(bh_device):
     ttnn.matmul(a, w, compute_kernel_config=cfg)
     cfg.math_fidelity = MathFidelity.HiFi4
     (op,) = _new_ops(bh_device, before, 'MatMul')
-    assert op_math_fidelity(op) == 'hifi2'
+    assert op_math_fidelity(op, BH) == 'hifi2'
+
+
+@pytest.mark.unit
+def test_the_backend_arch_decides_not_the_front_end_device(default_device):
+    # The front-end device was never set to an arch (Wormhole by default); a Blackhole run still gets
+    # Blackhole's default for an fp32 matmul, and a Wormhole run Wormhole's.
+    a = _tt(default_device, [1, 1, 32, 64], DataType.FLOAT32)
+    w = _tt(default_device, [1, 1, 64, 128], DataType.FLOAT32)
+    before = len(default_device.ops)
+    ttnn.matmul(a, w)
+    (op,) = _new_ops(default_device, before, 'MatMul')
+    assert (op_math_fidelity(op, BH), op_math_fidelity(op, WH)) == ('hifi4', 'hifi3')
+    op.perf_stats = {'instrs': {'mac': 128 * 6000}, 'inBytes': 64, 'outBytes': 64,
+                     'inParamCount': 0, 'inActCount': 0, 'outActCount': 0}
+    assert _cycles(op, devname=BH) == _old(4 * 128 * 6000)
+    assert _cycles(op, devname=WH) == _old(3 * 128 * 6000)
+    assert _cycles(op, devname='Grendel') == _old(128 * 6000)     # no fidelity on any other arch
 
 
 # ---- compute cycles --------------------------------------------------------------------------------
 @pytest.mark.unit
-@pytest.mark.parametrize('optype, instrs, pipe', [
-    ('MatMul', {'mac': 128 * 6000, 'add': 128 * 300}, 'matrix'),
-    ('Mul', {'mul': 128 * 777}, 'vector'),
-    ('LayerNormalization', {'add': 900, 'sub': 400, 'mul': 800, 'div': 20, 'rsqrt': 10, 'mac': 400}, 'vector'),
+@pytest.mark.parametrize('optype, instrs, pipe, inputs', [
+    ('MatMul', {'mac': 128 * 6000, 'add': 128 * 300}, 'matrix', _in('lofi')),
+    ('MatMul', {'mac': 128 * 6000, 'add': 128 * 300}, 'matrix', None),
+    ('Mul', {'mul': 128 * 777}, 'vector', None),
+    ('LayerNormalization', {'add': 900, 'sub': 400, 'mul': 800, 'div': 20, 'rsqrt': 10, 'mac': 400}, 'vector', None),
 ])
-def test_lofi_costs_exactly_what_it_did_before(optype, instrs, pipe):
-    for mf in ('lofi', None):
-        op = _op(optype, instrs=instrs, pipe=pipe, mf=mf)
-        assert _cycles(op) == sum(_old(n) for n in instrs.values())
-        assert op._util_factor == FLAT
+def test_lofi_costs_exactly_what_it_did_before(optype, instrs, pipe, inputs):
+    op = _op(optype, instrs=instrs, pipe=pipe, inputs=inputs)
+    assert _cycles(op) == sum(_old(n) for n in instrs.values())
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('fidelity, phases', [('HiFi2', 2), ('HiFi3', 3), ('HiFi4', 4)])
-def test_matmul_macs_cost_one_pass_per_phase(fidelity, phases):
-    # bias add and a fused activation keep the existing rate; only the MACs pay per pass
-    op = _op('MatMul', instrs={'mac': 128 * 6000, 'add': 128 * 300}, ckc=_ckc(fidelity))
+@pytest.mark.parametrize('optype', ['MatMul', 'Conv', 'ConvTranspose', 'ScaledDotProductAttention'])
+@pytest.mark.parametrize('fidelity, phases', [('hifi2', 2), ('hifi3', 3), ('hifi4', 4)])
+def test_macs_cost_one_pass_per_phase(optype, fidelity, phases):
+    # bias add, a fused activation and SDPA's exp keep the existing rate; only the MACs pay per pass
+    op = _op(optype, instrs={'mac': 128 * 6000, 'add': 128 * 300}, inputs=_in(fidelity))
     assert _cycles(op) == _old(phases * 128 * 6000) + _old(128 * 300)
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('optype, kernel, instrs, extra', [
-    # extra = the sensitive work charged (passes - 1) more times, by instruction
-    ('Mul', None, {'mul': 6000}, {'mul': 6000}),
-    ('Div', None, {'div': 6000}, {'mul': 6000}),               # SFPU reciprocal + one ELWMUL
-    ('LayerNormalization', None, {'add': 2 * 400 + 8, 'sub': 400, 'mul': 800, 'div': 16, 'rsqrt': 8, 'mac': 400},
-     {'add': 800, 'mul': 800, 'mac': 400}),                    # 2 reduces, square, normalise, gamma
-    ('LayerNormalization', RMS_NORM, {'add': 2 * 400 + 8, 'sub': 400, 'mul': 800, 'div': 16, 'rsqrt': 8, 'mac': 400},
-     {'add': 400, 'mul': 800, 'mac': 400}),                    # RMSNorm: one reduce
-    ('Softmax', None, {'cmp': 500, 'sub': 500, 'exp': 500, 'add': 500, 'div': 500},
-     {'add': 500, 'mul': 500}),                                # SUM reduce + multiply by 1/sum
-    ('Sum', None, {'add': 6000}, {'add': 6000}),
-    ('Mean', None, {'add': 6000, 'div': 60}, {'add': 6000}),
-    ('AveragePool', None, {'add': 6000, 'div': 60, 'mov': 60}, {'add': 6000}),
-    ('GlobalAveragePool', None, {'add': 6000, 'div': 60, 'mov': 60}, {'add': 6000}),
-    ('BatchNormalization', None, {'add': 6001, 'mac': 6000, 'rsqrt': 1, 'sub': 1, 'mul': 1},
-     {'mac': 6000, 'mul': 6000}),
-    ('GridSample', None, {'mul': 4000, 'add': 3000}, {'mul': 4000, 'add': 3000}),
-    ('ScaledDotProductAttention', None, {'mac': 6000, 'exp': 60}, {'mac': 6000}),
-    ('RotaryEmbeddingLlama', None, {'mov': 6000}, {}),        # Polaris models no multiply work for it
+@pytest.mark.parametrize('optype, instrs', [
+    ('Mul', {'mul': 6000}),
+    ('LayerNormalization', {'add': 808, 'sub': 400, 'mul': 800, 'div': 16, 'rsqrt': 8, 'mac': 400}),
+    ('Softmax', {'cmp': 500, 'sub': 500, 'exp': 500, 'add': 500, 'div': 500}),
+    ('BatchNormalization', {'add': 6001, 'mac': 6000, 'rsqrt': 1, 'sub': 1, 'mul': 1}),
 ])
-@pytest.mark.parametrize('mf, phases', [('hifi2', 2), ('hifi4', 4)])
-def test_fidelity_sensitive_work_pays_per_pass(optype, kernel, instrs, extra, mf, phases):
-    op = _op(optype, instrs=instrs, pipe='vector', mf=mf, kernel=kernel)
-    costed = dict(instrs)
-    for instr, work in extra.items():
-        costed[instr] = costed.get(instr, 0) + (phases - 1) * work
-    assert _cycles(op) == sum(_old(n) for n in costed.values())
-
-
-@pytest.mark.unit
-def test_an_op_with_no_fidelity_sensitive_path_is_unchanged():
-    # e.g. a bf16 x bf16 multiply: the shim resolves None and the SFPU cost stays as it was.
-    op = _op('Mul', instrs={'mul': 6000}, pipe='vector', mf=None)
-    assert _cycles(op) == _old(6000)
+def test_non_matmul_ops_keep_their_cost_whatever_their_attrs_say(optype, instrs):
+    op = _op(optype, {'math_fidelity': 'HiFi4'}, instrs=instrs, pipe='vector', inputs=_in('hifi4'))
+    assert _cycles(op) == sum(_old(n) for n in instrs.values())
 
 
 ARCH_CONFIGS = [('config/tt_wh.yaml', 'n150'), ('config/tt_bh.yaml', 'p100a'),
@@ -420,7 +428,7 @@ class _RealSimConfig(_SimConfig):
     """_SimConfig with a real arch instance's compute rates."""
 
     def __init__(self, pkg):
-        super().__init__(peak_ipc=pkg.peak_ipc)
+        super().__init__(peak_ipc=pkg.peak_ipc, devname=pkg.devname)
         self.lofi_mac_ipc = pkg.lofi_mac_ipc
 
 
@@ -443,7 +451,7 @@ def test_arch_configs_declare_the_lofi_mac_rate(yaml_path, name):
 def test_matmul_rate_is_the_same_for_every_format_and_fidelity_divides_it(yaml_path, name, precision):
     pkg = get_arspec_from_yaml(yaml_path)[1][name]
     n = 32 ** 3 * pkg.compute_units() * 300
-    cycles = {mf: _real_cycles(_op('MatMul', instrs={'mac': n}, mf=mf, precision=precision), pkg)
+    cycles = {mf: _real_cycles(_op('MatMul', instrs={'mac': n}, inputs=_in(mf), precision=precision), pkg)
               for mf in ('lofi', 'hifi2', 'hifi3', 'hifi4')}
     # LoFi: what an int8 matmul always cost, whatever the format (bf16 no longer pre-charged for HiFi4)
     assert cycles['lofi'] == _old(n, pkg.peak_ipc('matrix', 'mac', 'int8'))
@@ -462,7 +470,7 @@ def test_other_matrix_pipe_ops_keep_the_per_precision_rate():
 @pytest.mark.unit
 def test_without_a_declared_lofi_rate_matmuls_use_the_per_precision_rate():
     # _SimConfig has no lofi_mac_ipc: the arch declares none
-    op = _op('MatMul', instrs={'mac': 128 * 6000}, mf='hifi2', precision='bf16')
+    op = _op('MatMul', instrs={'mac': 128 * 6000}, inputs=_in('hifi2'), precision='bf16')
     assert _cycles(op, peak_ipc=128.0) == _old(2 * 128 * 6000, 128.0)
 
 
@@ -479,7 +487,7 @@ def test_macs_per_cycle_lofi_must_be_a_positive_integer(bad):
         ComputePipeModel.model_validate({**pipe, 'macs_per_cycle_lofi': bad})
 
 
-# ---- pipe utilization ------------------------------------------------------------------------------
+# ---- pipe utilization and fusion -------------------------------------------------------------------
 def _graph(*ops):
     by_name = {op.name: op for op in ops}
     return SimpleNamespace(get_ordered_nodes=lambda: list(by_name), get_op=by_name.__getitem__)
@@ -493,43 +501,46 @@ def _exec(*ops):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('optype, instr, pipe', [('MatMul', 'mac', 'matrix'), ('Mul', 'mul', 'vector')])
-@pytest.mark.parametrize('mf, util', [('lofi', FLAT), ('hifi2', FLAT / 2), ('hifi4', FLAT / 4)])
-def test_pipe_util_reports_peak_equivalent_work(optype, instr, pipe, mf, util):
-    # A compute-bound op: LoFi reports what it always did; each extra pass halves/quarters it.
-    op = _op(optype, instrs={instr: 128 * 6000}, pipe=pipe, mf=mf)
+@pytest.mark.parametrize('mf', ['lofi', 'hifi2', 'hifi4'])
+def test_pipe_util_counts_busy_fpu_cycles_including_the_extra_passes(mf):
+    # A compute-bound matmul keeps the FPU as busy at HiFi4 as at LoFi (it repeats its MVMULs), so it
+    # reports the same util, as the profiler and the LUT path do.
+    op = _op('MatMul', instrs={'mac': 128 * 6000}, inputs=_in(mf))
     summary = _exec(op)
-    assert op.exec_stats[f'{pipe}_pipe_util'] == pytest.approx(util)
-    assert summary[f'tot_{pipe}_pipe_util'] == pytest.approx(util)
+    st = op.exec_stats
+    assert st['matrix_pipe_util'] == pytest.approx(FLAT)
+    assert st['matrix_pipe_util'] == st['matrix_cycles'] / st['ideal_cycles'] * FLAT
+    assert summary['tot_matrix_pipe_util'] == pytest.approx(FLAT)
 
 
 @pytest.mark.unit
-def test_lofi_util_is_exactly_the_old_expression():
-    mm = _op('MatMul', instrs={'mac': 128 * 6000}, name='mm')
-    ln = _op('LayerNormalization', instrs={'mac': 128 * 600, 'mul': 128 * 1200}, pipe='vector', name='ln',
-             mf='lofi')
-    summary = _exec(mm, ln)
-    for op, pipe in ((mm, 'matrix'), (ln, 'vector')):
-        st = op.exec_stats
-        assert st[f'{pipe}_pipe_util'] == st[f'{pipe}_cycles'] / st['ideal_cycles'] * FLAT
-    tot_ideal = mm.exec_stats['ideal_cycles'] + ln.exec_stats['ideal_cycles']
-    assert summary['tot_vector_pipe_util'] == ln.exec_stats['vector_cycles'] / tot_ideal * FLAT
+def test_a_fused_group_sums_its_members_fidelity_costed_cycles():
+    # MatMul (HiFi2) fused with an Add through Device.execute_graph: the group's compute is the matmul's
+    # doubled MACs plus the add with the fusion overlap cost, as for any fused group.
+    mm = _op('MatMul', instrs={'mac': 128 * 6000}, name='mm', inputs=_in('hifi2'))
+    add = _op('Add', instrs={'add': 128 * 900}, pipe='vector', name='add')
+    ops = {'mm': mm, 'add': add}
+    graph = MagicMock()
+    graph.get_ordered_nodes.return_value = list(ops)
+    graph.get_op.side_effect = ops.__getitem__
+    graph.fuse_nodes.return_value = [['mm', 'add']]
+    wlmapspec = MagicMock()
+    wlmapspec.removal_spec.is_included.return_value = False
+    device = Device(_SimConfig(peak_ipc=128.0))
+    device.execute_graph(graph, wlmapspec)
 
+    mm_cycles = _old(2 * 128 * 6000)
+    add_cycles = math.ceil(_old(128 * 900) * (1.0 + Device.G_FUSE_OP_OVERLAP_COST_CONSTANT))
+    assert mm.compute_cycles == mm_cycles
+    assert mm.fused_op_cycles['compute_cycles'] == mm_cycles + add_cycles
+    assert mm.fused_op_cycles['matrix_cycles'] == mm_cycles
+    assert mm.fused_op_cycles['vector_cycles'] == add_cycles
+    assert add.fused_in_optimization and add.fused_with_op == 'mm'
 
-@pytest.mark.unit
-def test_graph_util_weights_each_op_by_its_factor():
-    mm = _op('MatMul', instrs={'mac': 128 * 6000}, name='mm', mf='hifi2')
-    sd = _op('ScaledDotProductAttention', {}, {'mac': 128 * 6000}, name='sd', mf='lofi')
-    summary = _exec(mm, sd)
-    c_mm, c_sd = mm.exec_stats['matrix_cycles'], sd.exec_stats['matrix_cycles']
-    assert summary['tot_matrix_pipe_util'] == pytest.approx(
-        (c_mm * mm._util_factor + c_sd * FLAT) / (c_mm + c_sd))
-    assert mm._util_factor == pytest.approx(FLAT / 2)
-
-
-@pytest.mark.unit
-def test_fused_group_util_factor():
-    assert _group_util_factor([(100, FLAT), (0, 0.1)], FLAT) == FLAT          # zero-cycle parts don't count
-    assert _group_util_factor([], FLAT) == FLAT
-    assert _group_util_factor([(100, FLAT), (300, FLAT / 4)], FLAT) == pytest.approx(
-        (100 * FLAT + 300 * FLAT / 4) / 400)
+    summary = device.get_exec_stats(_graph(mm, add), bs=1)
+    st = mm.exec_stats
+    assert st['matrix_pipe_util'] == st['matrix_cycles'] / st['ideal_cycles'] * FLAT
+    assert st['vector_pipe_util'] == st['vector_cycles'] / st['ideal_cycles'] * FLAT
+    # the fused-away Add adds nothing of its own; the graph totals are the head's
+    assert summary['tot_matrix_pipe_util'] == pytest.approx(st['matrix_pipe_util'])
+    assert summary['tot_vector_pipe_util'] == pytest.approx(st['vector_pipe_util'])

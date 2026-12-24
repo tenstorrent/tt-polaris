@@ -37,7 +37,8 @@ from typing import Any, Optional, Sequence, Union
 from .buffer import BufferType, ShardOrientation, TensorMemoryLayout
 from .memory import MemoryConfig
 from .tensor import DataType, Layout, Tensor, generate_new_op_name, require_ttnn_tensor, zeros
-from ttsim.back.math_fidelity import CONV_1X1, RMS_NORM, ttnn_op_fidelity
+from .fidelity import record_fidelity_inputs
+from ttsim.utils.math_fidelity import CONV_1X1
 from .types import TILE_HEIGHT, TILE_WIDTH
 
 
@@ -148,67 +149,15 @@ def _resolve_output_layout(kwargs: dict, tensor_args: list[Tensor]) -> "Layout |
     return None
 
 
-def _tt_dtype_name(t: Any) -> Optional[str]:
-    """The TT dtype name ('BFLOAT16', 'BFLOAT8_B', ...) a tensor carries on device, or None if unknown."""
-    dt = getattr(t, '_ttnn_dtype', None)
-    if dt is None:
-        try:
-            dt = DataType.from_numpy(t.dtype)
-        except Exception:
-            return None
-    return getattr(dt, 'name', None)
-
-
-def _device_arch_name(device: Any) -> str:
-    arch = getattr(device, 'architecture', None)
-    return getattr(arch, 'name', None) or 'WORMHOLE_B0'
-
-
-def _reduces_hw(dim: Any, rank: int) -> bool:
-    """Whether a ttnn reduction over ``dim`` reduces the tile (H or W) dims; None means every dim."""
-    if dim is None:
-        return True
-    dims = dim if isinstance(dim, (list, tuple)) else [dim]
-    return any(isinstance(d, int) and (d % rank if rank else d) >= rank - 2 for d in dims)
-
-
-def _set_math_fidelity(opobj: SimOp, optype: str, *, config: Any, call_kwargs: dict, tensors: Sequence[Any],
-                       device: Any, kernel: Optional[str] = None) -> None:
-    """Record on ``opobj`` the math fidelity tt-metal runs it at (ttsim/back/math_fidelity.py). Kept off
-    attrs, which key the operator LUT; resolved now, so a config the caller later changes does not move it."""
-    first = tensors[0] if tensors else None
-    rank = len(first.shape) if first is not None and getattr(first, 'shape', None) is not None else 0
-    kernel_size = call_kwargs.get('kernel_size')
-    opobj.compute_kernel_config = config
-    opobj.fidelity_kernel = kernel
-    opobj.math_fidelity = ttnn_op_fidelity(
-        optype,
-        arch=_device_arch_name(device),
-        config=config,
-        dtypes=[_tt_dtype_name(t) for t in tensors],
-        kernel=kernel,
-        program_config=call_kwargs.get('program_config'),
-        core_grid=call_kwargs.get('core_grid'),
-        fast_and_approximate_mode=call_kwargs.get('fast_and_approximate_mode'),
-        reduces_hw=len(tensors) == 1 and _reduces_hw(call_kwargs.get('dim'), rank),
-        kernel_hw=(int(kernel_size[0]) * int(kernel_size[1])
-                   if isinstance(kernel_size, (list, tuple)) and len(kernel_size) == 2 else None),
-        channels=call_kwargs.get('channels'),
-        mode=call_kwargs.get('mode'),
-    )
-
-
 def single_output_immediate_op(optype, /, preprocess=None):
 
     def _impl(*args, **kwargs):
 
-        # Taken before preprocess: conv2d_pp rebuilds the kwargs and drops the config. Read by the
-        # math-fidelity resolution below; kept off attrs, which key the operator LUT.
-        fidelity_kernel = kwargs.pop("_fidelity_kernel", None)
-        if preprocess is conv2d_pp and optype == "MatMul":
-            fidelity_kernel = CONV_1X1
+        # Taken before preprocess: conv2d_pp rebuilds the kwargs and drops the config. Read for the
+        # op's math fidelity below; kept off attrs, which key the operator LUT.
         call_kwargs = dict(kwargs)
         compute_kernel_config = kwargs.get("compute_kernel_config") or kwargs.get("compute_config")
+        fidelity_kernel = CONV_1X1 if (preprocess is conv2d_pp and optype == "MatMul") else None
         if preprocess:
             args, kwargs = preprocess(args, kwargs)
 
@@ -302,8 +251,8 @@ def single_output_immediate_op(optype, /, preprocess=None):
             C._ttnn_dtype = out_dt
 
         opobj = SimOp(opinfo)
-        _set_math_fidelity(opobj, optype, config=compute_kernel_config, call_kwargs=call_kwargs,
-                           tensors=tensor_args, device=device, kernel=fidelity_kernel)
+        record_fidelity_inputs(opobj, optype, config=compute_kernel_config, call_kwargs=call_kwargs,
+                               tensors=tensor_args, kernel=fidelity_kernel)
         opobj.get_perf_counts(new_args, [C])
         if optype in STORAGE_KEEPING_OPTYPES:
             # Shape inference (set_shape) recomputes the padded shape from the logical shape and layout;
@@ -669,7 +618,6 @@ def rms_norm(
         axis=-1,
         memory_config=memory_config,
         compute_kernel_config=compute_kernel_config,
-        _fidelity_kernel=RMS_NORM,   # tt-metal's RMSNorm kernel: one reduce, HiFi4 default
     )
 
 
@@ -2744,7 +2692,7 @@ def linear(*args, **kwargs):
         _propagate_ttnn_dtype([A], [C])
 
     opobj = SimOp(opinfo)
-    _set_math_fidelity(opobj, 'MatMul', config=ckc, call_kwargs=kwargs, tensors=[A, B], device=device)
+    record_fidelity_inputs(opobj, 'MatMul', config=ckc, call_kwargs=kwargs, tensors=[A, B])
     opobj.get_perf_counts(input_tensors, [C])
     opobj.update_tensor_counts(input_tensors, [C])
 
