@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from ttsim.ops.desc.registry import register_ops
+from ttsim.ops.desc import topk_perf
 from ttsim.ops.desc.helpers import (
     unary_fwd,
     bidir_bcast,
@@ -887,7 +888,7 @@ def topk_sinf(iTList, oTList, op, **kwargs):
         k_scalar_value = k_value[0]
     else:
         k_scalar_value = int(op.attrs.get('k', 1))
-    if k_scalar_value < 0:
+    if k_scalar_value <= 0:
         raise ValueError(f"TopK requires K value > 0: {k_scalar_value}")
     if k_scalar_value > d_axis:
         raise ValueError(f"TopK requires K value({k_scalar_value}) < dim(axis) = {d_axis}")
@@ -898,13 +899,27 @@ def topk_sinf(iTList, oTList, op, **kwargs):
     oTList[0].dtype = X.dtype
     oTList[1].dtype = np.dtype(np.int64)
     in_elems = sum(t.nelems() for t in iTList)
+    # The descriptor stays device-neutral: it keeps the whole-grid analytical cost ({'mov': 0}) and
+    # records the sort geometry. On architectures whose TopK kernel is modelled (Wormhole,
+    # Blackhole), Device.execute_op charges the SFPU sort network on tt-metal's cores from this
+    # geometry (ttsim/back/active_cores.py, ttsim/ops/desc/topk_perf.py). Stable TopK and non-last
+    # axes run kernels the model does not count, so they record no geometry and keep the fallback.
+    model_supported = _axis == XRank - 1 and not bool(op.attrs.get('stable', 0))
+    topk_geom = None
+    if model_supported:
+        tile_rows = topk_perf.tile_rows([int(d) for i, d in enumerate(X.shape) if i != _axis])
+        topk_geom = {'rows': tile_rows * topk_perf.TILE, 'width': d_axis, 'k': k_scalar_value,
+                     'largest': bool(_largest)}
+
     op.perf_stats = {
             'inElems' : in_elems,
             'outElems': oTList[0].nelems() + oTList[1].nelems(),
             'inBytes' : sum(t.nbytes(op.precision) for t in iTList),
             'outBytes': oTList[0].nbytes(op.precision) + oTList[1].nbytes(op.precision),
-            'instrs'  : {'mov': 0} #TODO: fix this for TopK
+            'instrs'  : {'mov': 0},
             }
+    if topk_geom is not None:
+        op.perf_stats['topk'] = topk_geom
     return
 
 
