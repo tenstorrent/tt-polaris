@@ -135,6 +135,12 @@ class PolarisRunConfig(BaseModel, extra='forbid'):
         description='Do not load the operator perf LUT; every op uses the analytical model (polaris --ignore-lut)',
     )
 
+    exclude_l1_from_dram: Optional[bool] = Field(
+        default=False,
+        description=('Charge only DRAM-resident tensors at DRAM bandwidth; L1 bytes cost no time '
+                     '(polaris --exclude-l1-from-dram)'),
+    )
+
     dryrun: Optional[bool] = Field(
         default=False, description='If true, run will not execute any commands, but will only print them'
     )

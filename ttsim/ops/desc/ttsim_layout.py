@@ -892,6 +892,8 @@ def _kv_update_perf(iTList: Sequence[SimTensor], op: Any) -> dict[str, Any]:
     k_elems, k_bytes = _kv_region_traffic(k_cache, [users, kc_shape[1], 1, kc_shape[-1]], elem_size)
     v_elems, v_bytes = _kv_region_traffic(v_cache, [users, vc_shape[1], 1, vc_shape[-1]], elem_size)
     side_elems, side_bytes = _tensor_traffic([k_in, v_in, *iTList[4:]], elem_size)
+    op.in_tensor_bytes = [k_bytes, _tensor_traffic([k_in], elem_size)[1], v_bytes,
+                          *(_tensor_traffic([t], elem_size)[1] for t in [v_in, *iTList[4:]])]
     return {
         'inElems': k_elems + v_elems + side_elems,
         'outElems': k_elems + v_elems,
@@ -912,6 +914,7 @@ def _kv_fill_perf(iTList: Sequence[SimTensor], op: Any) -> dict[str, Any]:
     inp_shape = require_shape_list(inp.shape, "PagedFillCache: input shape must be known")
     out_elems, out_bytes = _kv_region_traffic(cache, inp_shape, elem_size)
     in_elems, in_bytes = _tensor_traffic(iTList[1:], elem_size)
+    op.in_tensor_bytes = [0, *(_tensor_traffic([t], elem_size)[1] for t in iTList[1:])]
     return {
         'inElems': in_elems,
         'outElems': out_elems,
@@ -956,6 +959,8 @@ def _kv_sdpa_decode_perf(iTList: Sequence[SimTensor], oTList: Sequence[SimTensor
     k_elems, k_bytes = _kv_region_traffic(k_cache, [users, kc_shape[1], positions, head_dim], elem_size)
     v_elems, v_bytes = _kv_region_traffic(v_cache, [users, vc_shape[1], positions, v_head_dim], elem_size)
     side_elems, side_bytes = _tensor_traffic([q, *iTList[3:]], elem_size)
+    op.in_tensor_bytes = [_tensor_traffic([q], elem_size)[1], k_bytes, v_bytes,
+                          *(_tensor_traffic([t], elem_size)[1] for t in iTList[3:])]
     out_elems, out_bytes = _tensor_traffic(oTList, elem_size)
     return {
         'inElems': k_elems + v_elems + side_elems,

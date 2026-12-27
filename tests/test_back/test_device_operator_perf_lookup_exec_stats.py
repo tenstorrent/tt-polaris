@@ -74,6 +74,11 @@ def _create_stub_op(name, optype, compute_pipe="matrix"):
         mem_rd_cycles_fractional=500.0,
         mem_wr_cycles_fractional=500.0,
         repeat_count=1,
+        # Set by execute_op, which this stub bypasses
+        inDramBytes=4000,
+        outDramBytes=4000,
+        inL1Bytes=0,
+        outL1Bytes=0,
         precision="fp32",
         fused_op_cycles=None,
         exec_stats={},

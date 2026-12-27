@@ -162,6 +162,13 @@ class Device:
             _hybrid_curve = bool(getattr(simcfg_obj, "operator_lookup_hybrid_curve", False))
         else:
             _hybrid_curve = bool(operator_lookup_hybrid_curve)
+        # Temporary switch, on the device config like ignore_lut (polaris --exclude-l1-from-dram or arch YAML).
+        self.exclude_l1_from_dram = bool(getattr(simcfg_obj, 'exclude_l1_from_dram', False))
+        if self.exclude_l1_from_dram:
+            logger.info("Charging only DRAM-resident tensors at DRAM bandwidth (--exclude-l1-from-dram). "
+                        "L1 traffic has no cost model yet and takes no time, so ops that mostly move L1 data "
+                        "are too fast")
+
         # ignore_lut travels on the device config (set by polaris --ignore-lut or in the arch YAML)
         ignore_lut = bool(getattr(simcfg_obj, 'ignore_lut', False))
         if ignore_lut:
@@ -328,8 +335,13 @@ class Device:
         mem_to_dev_ratio = devfreq_MHz / self.memfreq_MHz
 
         # find memory cycles
-        mem_rd_bytes = op.perf_stats['inBytes']
-        mem_wr_bytes = op.perf_stats['outBytes']
+        if getattr(op, 'inDramBytes', None) is None or getattr(op, 'outDramBytes', None) is None:
+            # Placement never recorded (ONNX, TTSIM): no memory configs, so everything is DRAM.
+            op.inDramBytes, op.outDramBytes = int(op.perf_stats['inBytes']), int(op.perf_stats['outBytes'])
+        if self.exclude_l1_from_dram:
+            mem_rd_bytes, mem_wr_bytes = op.inDramBytes, op.outDramBytes
+        else:
+            mem_rd_bytes, mem_wr_bytes = op.perf_stats['inBytes'], op.perf_stats['outBytes']
 
         # Convert memory bytes to memory cycles in memory clock domain
         mem_rd_cycles_memclk = mem_rd_bytes / self.eff_bw_bytes_per_cycle
@@ -513,6 +525,7 @@ class Device:
             y_i.dtype = y.dtype
             y_i._memory_config = MemoryConfig(TensorMemoryLayout.WIDTH_SHARDED, BufferType.L1)
             sts_name = f"{m_i_name}.sti"
+            m_i.record_byte_placement([x, w_i], [y_i])
             y_i.op_in = [sts_name]
             y_sti = y_i.clone()
             y_sti.rename(f"{y_name}.split{i}.sti")
@@ -524,6 +537,7 @@ class Device:
                          'inList': [y_i.name], 'outList': [y_sti.name], 'attrs': {}})
             sts.get_perf_counts([y_i], [y_sti])
             sts.update_tensor_counts([y_i], [y_sti])
+            sts.record_byte_placement([y_i], [y_sti])
             wlgraph.add_op(sts)
             chunk_out_names.append(y_sti.name)
         concat_name = f"{opname}.concat"
@@ -542,6 +556,7 @@ class Device:
         # memory_config=L1_MEMORY_CONFIG)). Set the output memory so the downstream logits path
         # (typecast -> TopK) sees L1_INTERLEAVED, matching the capture.
         y._memory_config = MemoryConfig(TensorMemoryLayout.INTERLEAVED, BufferType.L1)
+        concat.record_byte_placement(concat_inputs, [y])
         wlgraph.add_op(concat)
         del wlgraph._ops[opname]
         if w_name in wlgraph._tensors and not w.op_in:
@@ -1123,6 +1138,10 @@ class Device:
         tot_outActCount  = sum(op_stat_iter('outActCount'))
         tot_outActBytes  = sum(op_stat_iter('outActCount', repeat=False, use_precision=True))
         tot_outBytes     = sum(op_stat_iter('outBytes', repeat=True))
+        tot_inDramBytes  = sum(op_stat_iter('inDramBytes', repeat=True))
+        tot_outDramBytes = sum(op_stat_iter('outDramBytes', repeat=True))
+        tot_inL1Bytes    = sum(op_stat_iter('inL1Bytes', repeat=True))
+        tot_outL1Bytes   = sum(op_stat_iter('outL1Bytes', repeat=True))
         tot_maxActCount  = max(x+y for x,y in zip(op_stat_iter('inActCount'), op_stat_iter('outActCount')))
         tot_maxActBytes  = max(x+y for x,y in zip(op_stat_iter('inActCount', repeat=False, use_precision=True),
                                                   op_stat_iter('outActCount', repeat=False, use_precision=True)))
@@ -1185,6 +1204,10 @@ class Device:
                 'maxActBytes'           : tot_maxActBytes,
                 'inBytes'               : tot_inBytes,
                 'outBytes'              : tot_outBytes,
+                'inDramBytes'           : tot_inDramBytes,
+                'outDramBytes'          : tot_outDramBytes,
+                'inL1Bytes'             : tot_inL1Bytes,
+                'outL1Bytes'            : tot_outL1Bytes,
                 'tot_ideal_cycles'      : tot_ideal_cycles,
                 'tot_ideal_msecs'       : tot_ideal_msecs,
                 'tot_cycles'            : tot_cycles,
@@ -1232,11 +1255,14 @@ class Device:
             # analytical mem cycles, making the aggregate inconsistent.
             mem_to_dev_ratio = self.freq_MHz / self.memfreq_MHz
             expected_bytes_per_device_clock = self.eff_bw_bytes_per_cycle / mem_to_dev_ratio
+            # The bytes execute_op charged
+            charged_rd_bytes = tot_inDramBytes if self.exclude_l1_from_dram else tot_inBytes
+            charged_wr_bytes = tot_outDramBytes if self.exclude_l1_from_dram else tot_outBytes
 
             if tot_mem_rd_cycles > 0:
-                actual_bytes_per_device_clock = tot_inBytes / tot_mem_rd_cycles
+                actual_bytes_per_device_clock = charged_rd_bytes / tot_mem_rd_cycles
                 # Allow for a single cycle of rounding error from the final ceil operation
-                expected_cycles = (tot_inBytes / self.eff_bw_bytes_per_cycle) * mem_to_dev_ratio
+                expected_cycles = (charged_rd_bytes / self.eff_bw_bytes_per_cycle) * mem_to_dev_ratio
                 # Check both directions: cycles should be close to expected (within +1 for ceiling)
                 if not _mem_cycles_within_slack(tot_mem_rd_cycles, expected_cycles):
                     raise ValueError(
@@ -1248,8 +1274,8 @@ class Device:
                         f"This indicates an inconsistency in memory traffic accounting."
                     )
             if tot_mem_wr_cycles > 0:
-                actual_bytes_per_device_clock = tot_outBytes / tot_mem_wr_cycles
-                expected_cycles = (tot_outBytes / self.eff_bw_bytes_per_cycle) * mem_to_dev_ratio
+                actual_bytes_per_device_clock = charged_wr_bytes / tot_mem_wr_cycles
+                expected_cycles = (charged_wr_bytes / self.eff_bw_bytes_per_cycle) * mem_to_dev_ratio
                 # Check both directions: cycles should be close to expected (within +1 for ceiling)
                 if not _mem_cycles_within_slack(tot_mem_wr_cycles, expected_cycles):
                     raise ValueError(

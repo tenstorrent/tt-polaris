@@ -219,6 +219,22 @@ class TTSimHLWlDevRunOpCSVPerfStats(BaseModel, extra='forbid'):
     outBytes: int = Field(
         description = 'Size in bytes of output elements'
     )
+    inDramBytes: int = Field(
+        default = 0,
+        description = 'Bytes read from tensors in DRAM (a tensor with no memory config counts as DRAM)'
+    )
+    outDramBytes: int = Field(
+        default = 0,
+        description = 'Bytes written to tensors in DRAM (a tensor with no memory config counts as DRAM)'
+    )
+    inL1Bytes: int = Field(
+        default = 0,
+        description = 'Bytes read from tensors in L1; no time is modelled for them'
+    )
+    outL1Bytes: int = Field(
+        default = 0,
+        description = 'Bytes written to tensors in L1; no time is modelled for them'
+    )
     instrs: dict[TypeInstrName, int] = Field(
         description = 'Map of instruction name to its count, within this operator'
     )
@@ -332,6 +348,10 @@ class TTSimHLWlDevRunOperatorPerfStats(BaseModel, extra='forbid'):
     outElems: int
     inBytes: int
     outBytes: int
+    inDramBytes: int = 0
+    outDramBytes: int = 0
+    inL1Bytes: int = 0
+    outL1Bytes: int = 0
     instrs: dict[TypeInstrName, int]
     inParamCount: int
     inActCount: int
@@ -403,6 +423,10 @@ class TTSimHLRunSummaryRow(BaseModel, extra='forbid'):
     maxActBytes           : int
     inBytes               : int
     outBytes              : int
+    inDramBytes           : int = 0
+    outDramBytes          : int = 0
+    inL1Bytes             : int = 0
+    outL1Bytes            : int = 0
     tot_cycles            : int
     tot_ideal_cycles      : int
     tot_msecs             : TypeTimeMS

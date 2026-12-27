@@ -324,6 +324,18 @@ def setup_cmdline_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
 
+    parser.add_argument(
+        '--exclude-l1-from-dram',
+        dest='exclude_l1_from_dram',
+        action='store_true',
+        default=False,
+        help=(
+            'Charge only tensors in DRAM at DRAM bandwidth (default: every tensor is charged as DRAM). '
+            'L1 bytes are reported but take no time, as there is no L1 cost model yet. '
+            'Changes analytical timing only, not ops timed by the LUT.'
+        ),
+    )
+
     #cmdline args processing
     args = parser.parse_args(argv)
     check_args(args)
@@ -547,6 +559,11 @@ def polaris(args: argparse.Namespace | runcfgmodel.PolarisRunConfig) -> int:
             _dev.ignore_lut = True
         if args.operator_lookup_hybrid_curve:
             WARNING('--operator-lookup-hybrid-curve has no effect with --ignore-lut: no operator LUT is loaded')
+
+    # Also rides on the device config. Temporary, see PackageInstanceModel.exclude_l1_from_dram.
+    if bool(getattr(args, 'exclude_l1_from_dram', False)):
+        for _dev in devspec.values():
+            _dev.exclude_l1_from_dram = True
 
     if args.datatype is not None:
         # set the data type for the simulation

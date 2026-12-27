@@ -74,6 +74,8 @@ def create_mock_op(name, optype, removed=False, fused=False, fused_with=None,
     # Add fractional cycles for accurate aggregation (matching device.py implementation)
     op.mem_rd_cycles_fractional = float(mem_rd_cycles)
     op.mem_wr_cycles_fractional = float(mem_wr_cycles)
+    # Set by execute_op, which these mocks bypass
+    op.inDramBytes, op.outDramBytes, op.inL1Bytes, op.outL1Bytes = 4000, 4000, 0, 0
     op.repeat_count = repeat_count
     op.precision = precision
     op.fused_op_cycles = None

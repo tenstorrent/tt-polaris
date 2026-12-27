@@ -35,6 +35,16 @@ class SimOp:
         # with input tensors dim/shape being well defined
         self.perf_stats: Union[dict, None]   = None
 
+        # Bytes read from each input, in inList order. A descriptor sets it when inBytes is not the sum of
+        # the input tensor sizes (e.g. KV-cache ops); record_byte_placement() uses it.
+        self.in_tensor_bytes: Union[list[int], None] = None
+
+        # inBytes / outBytes split by where the tensors live, set by record_byte_placement().
+        self.inDramBytes: Union[int, None]  = None
+        self.outDramBytes: Union[int, None] = None
+        self.inL1Bytes: int  = 0
+        self.outL1Bytes: int = 0
+
         # Frozen shape snapshots: captured at the end of get_perf_counts() so that
         # later tensor mutations (e.g. model-level set_shape) don't retroactively
         # alter the shapes recorded in CSV output.  See docs/design/simop-shape-snapshot.md.
@@ -125,6 +135,18 @@ class SimOp:
             })
         return
 
+    def record_byte_placement(self, inT, outT) -> None:
+        """Record how many of the op's bytes are DRAM and how many are L1.
+
+        Call it once the outputs' memory configs are final (they are set after get_perf_counts) and before
+        a later in-place to_memory_config can change them. An op it is never called for (ONNX, TTSIM) counts
+        as all DRAM."""
+        if self.perf_stats is None:
+            return
+        self.inDramBytes, self.inL1Bytes = _split_bytes_by_placement(
+            self.perf_stats['inBytes'], inT, self.in_tensor_bytes)
+        self.outDramBytes, self.outL1Bytes = _split_bytes_by_placement(self.perf_stats['outBytes'], outT)
+
     def set_precision(self, prec):
         self.precision = prec
 
@@ -144,6 +166,36 @@ class SimOp:
             return self.precision
         assert tensor.dtype is not None, f"Tensor {tensor.name} has no dtype set"
         return tensor.dtype
+
+def _in_l1(tensor) -> bool:
+    """True when the tensor's memory config places it in L1. No memory config means DRAM."""
+    buffer_type = getattr(tensor.memory_config(), 'buffer_type', None)
+    return getattr(buffer_type, 'name', None) in ('L1', 'L1_SMALL')
+
+
+def _split_bytes_by_placement(total: int, tensors, tensor_bytes=None) -> tuple[int, int]:
+    """Split an op's byte count into (DRAM bytes, L1 bytes) by where its tensors live.
+
+    ``tensor_bytes`` is the traffic per tensor when the descriptor recorded it, and is used as given.
+    Otherwise a uniform placement gives the whole ``total`` to one side, and a mixed one shares ``total``
+    in proportion to tensor size: exact when ``total`` is the sum of the tensor sizes."""
+    in_l1 = [_in_l1(t) for t in tensors]
+    if tensor_bytes is not None:
+        assert len(tensor_bytes) == len(in_l1), \
+            f"per-tensor bytes cover {len(tensor_bytes)} tensors, op has {len(in_l1)}"
+        l1_bytes = int(sum(b for b, l1 in zip(tensor_bytes, in_l1) if l1))
+        return int(sum(tensor_bytes)) - l1_bytes, l1_bytes
+    total = int(total)
+    if not any(in_l1):
+        return total, 0
+    if all(in_l1):
+        return 0, total
+    sizes = [int(t.nbytes()) for t in tensors]
+    if sum(sizes) <= 0:
+        return total, 0
+    l1_bytes = total * sum(s for s, l1 in zip(sizes, in_l1) if l1) // sum(sizes)
+    return total - l1_bytes, l1_bytes
+
 
 def get_tensor_broadcast_shape(shape1, shape2):
     """Determine broadcasted shape for element-wise operations"""
