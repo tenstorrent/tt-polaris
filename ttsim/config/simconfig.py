@@ -495,6 +495,11 @@ class PackageInstanceModel(BaseModel, extra='forbid'):
     #: When True, do not load ``operator_lookup_file``; every op uses the analytical model.
     #: Set at run time by ``polaris.py --ignore-lut`` (or per instance in the arch YAML).
     ignore_lut: bool = False
+    #: When True, only bytes of tensors in DRAM are charged at DRAM bandwidth; L1 bytes are reported but
+    #: cost no time (there is no L1 cost model yet). When False, every byte is charged as DRAM.
+    #: Set at run time by ``polaris.py --exclude-l1-from-dram`` (or per instance in the arch YAML).
+    #: Temporary: to be removed, with True as the only behaviour, once L1 traffic has its own cost.
+    exclude_l1_from_dram: bool = False
     #: Worker (Tensix) compute grid [x, y] = (num_cols, num_rows), i.e. what tt-metal's
     #: device.compute_with_storage_grid_size() reports (WH n150 8x8 = 64, BH p100a 11x10 = 110).
     #: Two uses:

@@ -1865,18 +1865,31 @@ def _matmul_1x1_with_hw_fields(*args, **kwargs):
     if _act is not None and tilize_before_matmul_enabled(getattr(_act, 'device', None)):
         if _act.get_layout() == Layout.ROW_MAJOR_LAYOUT and getattr(_act, 'device', None) is not None:
             from .ttnn_shim import tilize_op as _tilize_op
-            _src_mc = getattr(_act, '_memory_config', None)
-            _act = _tilize_op(_act, element_size=_act.element_size())
             # Tilize is a layout change, not a re-shard: the tensor keeps its
-            # sharding.  tilize_op does not carry `_memory_config` across, which
-            # left the matmul downstream with None and broke the chain that
-            # decides whether a Reshard is needed.
-            if _src_mc is not None and getattr(_act, '_memory_config', None) is None:
-                _act._memory_config = _src_mc
+            # sharding.  Without it the matmul downstream sees None, which breaks
+            # the chain that decides whether a Reshard is needed.  Pass it in rather
+            # than set it afterwards: add_op records the output's placement.
+            _act = _tilize_op(_act, element_size=_act.element_size(),
+                              memory_config=getattr(_act, '_memory_config', None))
             if 'input_tensor' in kwargs:
                 kwargs['input_tensor'] = _act
             else:
                 args = (_act,) + tuple(args[1:])
+
+    # Before the op is created: its byte counts are taken then, from the stored weight and bias
+    # (the bias is padded to whole tiles).
+    if weight_t is not None and weight_t.shape is not None and len(weight_t.shape) == 4:
+        C_out = int(weight_t.shape[0])
+        C_in = int(weight_t.shape[1])
+        kH = int(weight_t.shape[2])
+        kW = int(weight_t.shape[3])
+        weight_t.hw_shape = [1, 1, C_in * kH * kW, C_out]
+        weight_t._hw_dtype = DataType.BFLOAT8_B
+        weight_t._hw_layout = Layout.TILE_LAYOUT
+        if bias_t is not None:
+            bias_t.hw_shape = [1, 1, 1, C_out]
+            bias_t._hw_dtype = DataType.BFLOAT8_B
+            bias_t._hw_layout = Layout.TILE_LAYOUT
 
     result = _matmul_1x1_raw(*args, **kwargs)
 
@@ -1907,18 +1920,6 @@ def _matmul_1x1_with_hw_fields(*args, **kwargs):
             if _op is not None and isinstance(getattr(_op, 'attrs', None), dict):
                 _op.attrs['math_fidelity'] = _mf_name
 
-    if weight_t is not None and weight_t.shape is not None and len(weight_t.shape) == 4:
-        C_out = int(weight_t.shape[0])
-        C_in = int(weight_t.shape[1])
-        kH = int(weight_t.shape[2])
-        kW = int(weight_t.shape[3])
-        weight_t.hw_shape = [1, 1, C_in * kH * kW, C_out]
-        weight_t._hw_dtype = DataType.BFLOAT8_B
-        weight_t._hw_layout = Layout.TILE_LAYOUT
-        if bias_t is not None:
-            bias_t.hw_shape = [1, 1, 1, C_out]
-            bias_t._hw_dtype = DataType.BFLOAT8_B
-            bias_t._hw_layout = Layout.TILE_LAYOUT
     # The activation the MATMUL consumes — not the one this function was called
     # with.  When set_tilize_before_matmul is on, a Tilize was inserted above and
     # kwargs['input_tensor'] was rebound to its output; tagging the ORIGINAL

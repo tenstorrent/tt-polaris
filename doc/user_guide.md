@@ -83,6 +83,18 @@ python polaris.py [options] --archspec <arch_config> --wlspec <workload_spec> --
   `lut_hit_source = analytical`, which means the LUT *was* loaded but had no matching entry for that op.
   `CONFIG/<dev>.json` in the study output directory shows which case applied (`ignore_lut` and
   `operator_lookup_file` of the device).
+- `--exclude-l1-from-dram`: Charge only tensors that live in DRAM at DRAM bandwidth. By default every
+  tensor is charged as DRAM, including those in L1. This is a temporary switch: there is no L1 cost model
+  yet, so with it on, L1 bytes take no time and ops that mostly move L1 data are too fast. Once L1 traffic
+  has its own cost, the switch goes away and this accounting becomes the only behaviour.
+  - Applies to TTNN workloads. A tensor with no memory config counts as DRAM, and ONNX and TTSIM workloads
+    have none, so their results do not change.
+  - Changes analytical timing only. Ops timed by the LUT keep their measured time.
+  - Can also be set with `exclude_l1_from_dram: true` on a package instance in the arch YAML (that device
+    only) or in a `polproj` run config.
+
+  The opstats and summary files always report the split as `inDramBytes`, `inL1Bytes`, `outDramBytes` and
+  `outL1Bytes`, whether or not the switch is on. Each pair adds up to `inBytes` / `outBytes`.
 
 **LUT timing and the analytical guardband:** LUT-sourced timing is **not** subject to the 25%
 analytical guardband (`G_GUARDBAND`) that TT-Polaris applies to estimated op durations. When a LUT

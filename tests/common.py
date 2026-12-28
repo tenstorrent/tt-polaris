@@ -61,8 +61,10 @@ class TypeSpecResetter:
 @pytest.fixture
 def reset_typespec():
     """
-        Fixture to reset the type spec before each test.
+        Fixture to reset the type spec before and after each test, so it does not leak into tests that
+        expect it unset.
     """
     resetter = TypeSpecResetter()
     yield resetter
+    TypeSpecResetter()
 

@@ -222,6 +222,28 @@ def test_polaris_no_hybrid_curve_warning_without_ignore_lut(reset_typespec, monk
     assert not any('has no effect' in m for m in messages), messages
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize('source', ['cli', 'runconfig'])
+@pytest.mark.parametrize('enabled', [True, False])
+def test_polaris_exclude_l1_from_dram_reaches_every_device(reset_typespec, monkeypatch, tmp_path, source, enabled):
+    seen = _capture_devspec(monkeypatch)
+    if source == 'cli':
+        rc = polaris.main([
+            '--odir', str(tmp_path), '--study', 'dummy',
+            '--wlspec', 'config/mlperf_inference.yaml',
+            '--archspec', 'config/all_archs.yaml',
+            '--wlmapspec', 'config/wl2archmapping.yaml',
+            '--filterarch', 'Q1_A1', '--filterwli', 'rn50_b1',
+        ] + (['--exclude-l1-from-dram'] if enabled else []))
+    else:
+        cfg = _polaris_args(source, tmp_path, ignore_lut=False)
+        cfg.exclude_l1_from_dram = enabled
+        rc = polaris.polaris(cfg)
+    assert rc == 0
+    assert len(seen['devspec']) > 1
+    assert all(d.exclude_l1_from_dram is enabled for d in seen['devspec'].values())
+
+
 def _run_polaris_cli(extra_args, tmp_path):
     """Invoke polaris.py as a subprocess and return the CompletedProcess."""
     repo_root = Path(polaris.__file__).parent

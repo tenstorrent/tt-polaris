@@ -193,6 +193,10 @@ class Device:
     def add_op(self, o):
         if o.name not in self.ops:
             self.ops[o.name] = o
+            # Output memory configs are final here, unlike when the op's bytes were counted.
+            # An op with a tensor from another device is left unrecorded, which counts as all DRAM.
+            if all(n in self.tensors for n in (*o.inList, *o.outList)):
+                o.record_byte_placement([self.tensors[n] for n in o.inList], [self.tensors[n] for n in o.outList])
 
     def get_graph(self):
         gg = WorkloadGraph('xxx')
