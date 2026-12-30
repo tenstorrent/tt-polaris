@@ -131,6 +131,11 @@ and minor spelling variants still pass.
 | `llama3/run-llama3dual-decode-bh.sh`  | BH | TT-Polaris dual-mode llama3, batch-1 (decode phase) |
 | `llama3/run-llama3dual-prefill-wh.sh` | WH | TT-Polaris dual-mode llama3, batch-1 (prefill phase) |
 | `llama3/run-llama3dual-prefill-bh.sh` | BH | TT-Polaris dual-mode llama3, batch-1 (prefill phase) |
+| `qwen35/run-qwen35dual-prefill-bh.sh` | BH | TT-Polaris dual-mode Qwen3.5-9B, batch-1 (prefill phase); `QWEN36_GDN_FUSED_PREFILL=1` for the fused DeltaNet variant |
+| `qwen35/run-qwen35dual-decode-bh.sh`  | BH | TT-Polaris dual-mode Qwen3.5-9B, batch-1 (decode phase) |
+| `qwen35/run-qwen35dual-vision-bh.sh`  | BH | TT-Polaris dual-mode Qwen3.5-9B vision encoder |
+| `qwen35/run-qwen35ref-bh.sh`          | BH | tt-metal Qwen3.5-9B text demo, single P150, `traced_128` (prefill and decode in one capture); `MAX_GEN` generated tokens (default 8); needs `patches/qwen36_max_gen.patch` |
+| `qwen35/run-qwen35ref-nonoc-bh.sh`    | BH | as `run-qwen35ref-bh.sh`, without the NOC-trace pass (`--skip-noc-trace`; two-CSV merge, time-only LUT entries) |
 
 `check_arch.sh` is a sourced helper, not a run-script (see "Arch matching").
 

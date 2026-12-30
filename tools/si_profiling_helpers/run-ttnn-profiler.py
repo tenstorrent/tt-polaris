@@ -48,6 +48,8 @@ Required Arguments:
 Optional Arguments:
     --pytest            Run command with pytest (-m pytest prefix)
     --basic-only        Skip NOC traces and performance counter collection
+    --skip-noc-trace    Skip only the NOC-trace pass. The merge runs on the raw and perf CSVs
+                        with --allow-missing-noctrace (no NOC-trace columns). NPE is not required.
     --op-support-count  Maximum number of ops tracy will profile (default: 100000)
     --disable-logging   Disable TTNN logging (enable_logging=False in config overrides)
                         Some workloads like VGG have device synchronize calls that
@@ -69,6 +71,11 @@ Optional Arguments:
                         because tracy now runs with --check-exit-code, so a failed/timed-out
                         capture pass already aborts the run (see run_profiler); pass --fail-check
                         to also gate on a plain non-profiled run first.
+    --only {failcheck,raw,perf,trace}
+                        Run exactly one step after the board reset: the no-tracy pre-flight
+                        (failcheck) or one Tracy pass (raw, perf or trace). The merge is skipped,
+                        because it needs raw+perf+trace. Cannot be combined with --basic-only,
+                        --fail-check or --skip-noc-trace. NPE is required only for --only trace.
     --disable-dram-drop-guard  Disable the DRAM-drop guard (on by default). Normally, if the
                         profiler DRAM-buffer-overflow marker appears too frequently (capture likely
                         incomplete), the command is given a grace period and then force-stopped.
@@ -108,7 +115,8 @@ Notes:
     - The script runs up to 3 profiling passes:
       1. Raw profiling with TTNN config overrides
       2. Performance counter collection (unless --basic-only)
-      3. NOC trace collection (unless --basic-only)
+      3. NOC trace collection (unless --basic-only or --skip-noc-trace)
+      --only runs exactly one of these steps, or only the --fail-check pre-flight.
     - Execution stops if the pre-flight (when enabled with --fail-check) or any pass fails
     - DRAM-drop guard (on by default; --disable-dram-drop-guard turns it off): if the profiler
       DRAM-buffer-overflow marker ("Profiler DRAM buffers were full, markers were dropped!") is
@@ -682,6 +690,7 @@ _MERGE_TOOL_BY_VARIANT = {
 
 def run_merge(output_dir: str, dram_peak_bw_gbps: float, show_output: bool = False,
               merge_variant: str = 'iterative',
+              allow_missing_noctrace: bool = False,
               log_path: str | None = None,
               dram_drop_guard: bool = True,
               status: "RunStatus | None" = None,
@@ -712,6 +721,8 @@ def run_merge(output_dir: str, dram_peak_bw_gbps: float, show_output: bool = Fal
     merged_csv = os.path.join(output_dir, f'merged_ops_{os.path.basename(output_dir)}.csv')
     argv = [sys.executable, merge_tool, '--input-dir', output_dir,
             '--dram-peak-bw-gbps', str(dram_peak_bw_gbps), '--output', merged_csv]
+    if allow_missing_noctrace:
+        argv.append('--allow-missing-noctrace')
     logger.info(f'merging three CSVs in {output_dir} (--dram-peak-bw-gbps {dram_peak_bw_gbps})')
     result = run_and_capture(argv, show_output=show_output, log_path=log_path,
                              dram_drop_guard=dram_drop_guard, status=status, step_name=step_name)
@@ -933,6 +944,12 @@ def main() -> int:
         '--basic-only', action='store_true', help='Only run basic profiling (skip NOC traces and performance counters)'
     )
     parser.add_argument(
+        '--skip-noc-trace', action='store_true',
+        help='Skip only the NOC-trace pass: run the basic and perf-counter passes, then merge the two CSVs '
+             'with --allow-missing-noctrace (no NOC-trace columns; LUT entries are time-only). '
+             'tt-npe is not required.',
+    )
+    parser.add_argument(
         '--disable-logging',
         action='store_true',
         help='Disable TTNN logging (enable_logging=False). Use for workloads like VGG with device synchronize calls that fail when logging is enabled. Defaults to logging enabled.',
@@ -955,6 +972,10 @@ def main() -> int:
                              'Off by default since tracy runs with --check-exit-code, '
                              'which already aborts the run on a failed/timed-out capture pass; pass '
                              '--fail-check to also gate on a plain non-profiled run first.')
+    parser.add_argument('--only', choices=['failcheck', 'raw', 'perf', 'trace'], default=None,
+                        help='Run exactly one step after the board reset: the no-tracy pre-flight (failcheck) '
+                             'or one Tracy pass (raw, perf or trace). Skips the merge. Cannot be combined '
+                             'with --basic-only, --fail-check or --skip-noc-trace.')
     parser.add_argument('--disable-dram-drop-guard', action='store_true',
                         help='Disable the DRAM-drop guard (on by default). Normally, if the profiler '
                              'DRAM-buffer-overflow marker appears too frequently (capture likely incomplete), '
@@ -985,6 +1006,19 @@ def main() -> int:
     logger.remove()
     logger.add(sys.stdout, level='INFO')
 
+    only = args.only
+    if only is not None and (args.basic_only or args.fail_check or args.skip_noc_trace):
+        logger.error('--only cannot be combined with --basic-only, --fail-check or --skip-noc-trace.')
+        return 1
+    # Which steps run. Without --only these reduce to the original --fail-check / --basic-only /
+    # --skip-noc-trace logic.
+    do_failcheck = (only == 'failcheck') if only is not None else args.fail_check
+    do_raw = only in (None, 'raw')
+    do_perf = only == 'perf' or (only is None and not args.basic_only)
+    do_trace = only == 'trace' or (only is None and not args.basic_only and not args.skip_noc_trace)
+    # --skip-noc-trace still merges: raw + perf with --allow-missing-noctrace.
+    full_capture = do_raw and do_perf and (do_trace or args.skip_noc_trace)
+
     if not args.dryrun:
         if os.path.exists(output_dir):
             logger.error(f'Output directory {output_dir} already exists. Please specify a new directory.')
@@ -993,7 +1027,7 @@ def main() -> int:
         # pass now pins TT_METAL_LOGS_PATH / TT_METAL_PROFILER_DIR to its own
         # output dir (see run_profiler), so tt-metal writes nothing into cwd and
         # concurrent runs from the same directory no longer collide.
-        if not args.basic_only and not is_npe_on_path():
+        if do_trace and not is_npe_on_path():
             logger.error('NPE not on path; source tt-npe/ENV_SETUP')
             return 1
         os.makedirs(output_dir)
@@ -1011,14 +1045,19 @@ def main() -> int:
     failcheck_dir = os.path.join(output_dir, 'failcheck')
 
     # Plan the pipeline steps for the live run-status sidecar (no sidecar in dryrun). 'merge' is
-    # planned only for a full capture (not --basic-only). Steps that never start (short-circuited
+    # planned only for a full capture (not --basic-only / --only). Steps that never start (short-circuited
     # after an earlier failure) are marked 'skipped' at finalize().
     step_names = ['board_reset']
-    if args.fail_check:
+    if do_failcheck:
         step_names.append('failcheck')
-    step_names.append('raw')
-    if not args.basic_only:
-        step_names += ['perf', 'trace', 'merge']
+    if do_raw:
+        step_names.append('raw')
+    if do_perf:
+        step_names.append('perf')
+    if do_trace:
+        step_names.append('trace')
+    if full_capture:
+        step_names.append('merge')
     status = RunStatus(output_dir, command, pytest_mode, step_names) if not args.dryrun else None
 
     def _start(step: str) -> None:
@@ -1051,7 +1090,7 @@ def main() -> int:
     # --check-exit-code, so a failed/timed-out capture pass already trips anyfails() and aborts.
     # Appending to results makes the pass guards below and the merge short-circuit, and main()
     # already exits non-zero when anyfails.
-    if not anyfails(results) and args.fail_check:
+    if not anyfails(results) and do_failcheck:
         _start('failcheck')
         fc = run_failcheck(command, pytest_mode, failcheck_dir, show_output=show_output, dryrun=args.dryrun,
                            log_path=os.path.join(output_dir, 'failcheck_results_typescript.txt'),
@@ -1062,7 +1101,7 @@ def main() -> int:
             logger.error('no-tracy fail-check failed -- aborting before the Tracy capture passes. '
                          'Fix the command; see failcheck_results_typescript.txt.')
 
-    if not anyfails(results):
+    if not anyfails(results) and do_raw:
         logger.info('board reset successful, starting profiling runs')
         _start('raw')
         result1 = run_profiler(
@@ -1077,33 +1116,32 @@ def main() -> int:
         results.append(result1)
         _finish('raw', result1)
 
-    if not args.basic_only:
-        if not anyfails(results):
-            _start('perf')
-            result2 = run_profiler(
-                command, perf_dir, pytest_mode, report_name,
-                collect_noc_traces=False, collect_perf_counters=True,
-                enable_logging=enable_logging, show_output=show_output, dryrun=args.dryrun,
-                op_support_count=args.op_support_count,
-                no_op_info_cache=args.no_op_info_cache,
-                log_path=os.path.join(output_dir, 'perf_results_typescript.txt'),
-                dram_drop_guard=dram_guard, status=status, step_name='perf',
-            )
-            results.append(result2)
-            _finish('perf', result2)
-        if not anyfails(results):
-            _start('trace')
-            result3 = run_profiler(
-                command, trace_dir, pytest_mode, report_name,
-                collect_noc_traces=True, collect_perf_counters=False,
-                enable_logging=enable_logging, show_output=show_output, dryrun=args.dryrun,
-                op_support_count=args.op_support_count,
-                no_op_info_cache=args.no_op_info_cache,
-                log_path=os.path.join(output_dir, 'trace_results_typescript.txt'),
-                dram_drop_guard=dram_guard, status=status, step_name='trace',
-            )
-            results.append(result3)
-            _finish('trace', result3)
+    if not anyfails(results) and do_perf:
+        _start('perf')
+        result2 = run_profiler(
+            command, perf_dir, pytest_mode, report_name,
+            collect_noc_traces=False, collect_perf_counters=True,
+            enable_logging=enable_logging, show_output=show_output, dryrun=args.dryrun,
+            op_support_count=args.op_support_count,
+            no_op_info_cache=args.no_op_info_cache,
+            log_path=os.path.join(output_dir, 'perf_results_typescript.txt'),
+            dram_drop_guard=dram_guard, status=status, step_name='perf',
+        )
+        results.append(result2)
+        _finish('perf', result2)
+    if not anyfails(results) and do_trace:
+        _start('trace')
+        result3 = run_profiler(
+            command, trace_dir, pytest_mode, report_name,
+            collect_noc_traces=True, collect_perf_counters=False,
+            enable_logging=enable_logging, show_output=show_output, dryrun=args.dryrun,
+            op_support_count=args.op_support_count,
+            no_op_info_cache=args.no_op_info_cache,
+            log_path=os.path.join(output_dir, 'trace_results_typescript.txt'),
+            dram_drop_guard=dram_guard, status=status, step_name='trace',
+        )
+        results.append(result3)
+        _finish('trace', result3)
 
     if args.dryrun:
         return 0
@@ -1115,8 +1153,8 @@ def main() -> int:
     # --basic-only / any failed pass; skipped (non-fatal) when the board is unknown
     # or tt-smi is unavailable (e.g. off-device) -- merge manually in that case.
     # Runs BEFORE cleanup so the source CSVs still exist.
-    if args.basic_only:
-        logger.info('--basic-only: skipping merge (needs raw+perf+trace).')
+    if not full_capture:
+        logger.info(f'{"--only " + only if only else "--basic-only"}: skipping merge (needs raw+perf+trace).')
     elif anyfails(results):
         logger.warning('a profiling pass failed; skipping merge.')
         _skip('merge')
@@ -1134,6 +1172,7 @@ def main() -> int:
             logger.info(f'on-device merge: board_type={board} -> interim DRAM peak BW {bw} GB/s (PLACEHOLDER)')
             _start('merge')
             merge_res = run_merge(output_dir, bw, show_output=show_output, merge_variant=args.merge_variant,
+                                  allow_missing_noctrace=args.skip_noc_trace,
                                   log_path=os.path.join(output_dir, 'merge_results_typescript.txt'),
                                   dram_drop_guard=dram_guard, status=status, step_name='merge')
             results.append(merge_res)

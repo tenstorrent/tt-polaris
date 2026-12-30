@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: (C) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+# Local-only tt-metal modification for SI profiling — INTENTIONALLY NOT upstreamed.
+# Adds a QWEN36_MAX_GEN environment override for the generated-token count of the qwen36 text demo.
+# The demo never reads the device profiler during the run. With the 50 tokens of traced_128, the
+# 49 decode-trace replays overflow the profiler DRAM buffer, and the newest markers (the timed
+# prefill and decode) are dropped. Unset, the demo runs unchanged.
+# Used by presets/qwen35/run-qwen35ref-bh.sh and run-qwen35ref-nonoc-bh.sh (MAX_GEN knob).
+# Made against tt-metal 8e47a04.
+# Context-format diff: apply with `patch -p1` from the tt-metal root, so the hunk is located by its
+# surrounding context, not by absolute line numbers (robust to tt-metal version drift).
+*** a/models/demos/blackhole/qwen36/demo/text_demo.py
+--- b/models/demos/blackhole/qwen36/demo/text_demo.py
+***************
+*** 328,333 ****
+--- 328,338 ----
+      """E2e text generation: prefill + decode."""
+      from transformers import AutoTokenizer
+  
++     # Local SI-profiling override: QWEN36_MAX_GEN sets the generated-token count.
++     if os.environ.get("QWEN36_MAX_GEN"):
++         max_generated_tokens = int(os.environ["QWEN36_MAX_GEN"])
++         logger.info(f"QWEN36_MAX_GEN: generating {max_generated_tokens} tokens")
++ 
+      device = mesh_device
+      if batch > 1 and not _MULTI:
+          pytest.skip("batched decode is the TP (multi-device) path; run with MESH_DEVICE=P150x4 or P150x8")

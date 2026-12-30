@@ -122,6 +122,20 @@ python run-ttnn-profiler.py \
     --output-dir ./profiler_output \
     --basic-only
 
+# Basic + perf-counter passes, no NOC traces; two-CSV merge (time-only LUT entries)
+python run-ttnn-profiler.py \
+    --command "test_ttnn_functional_vit.py" \
+    --report-name vit_test \
+    --output-dir ./profiler_output \
+    --skip-noc-trace
+
+# One step only (failcheck, raw, perf or trace); no merge
+python run-ttnn-profiler.py \
+    --command "test_ttnn_functional_vit.py" \
+    --report-name vit_test \
+    --output-dir ./profiler_output \
+    --only perf
+
 # Full profiling with pytest and cleanup
 python run-ttnn-profiler.py \
     --command "tests/ttnn/unit_tests/test_model.py::test_forward" \
